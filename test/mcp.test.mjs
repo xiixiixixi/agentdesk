@@ -6,7 +6,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -28,7 +28,7 @@ const ELEMENT_PNG_B64 =
 
 const ALL_TOOLS = [
   'ab_list_browsers', 'ab_status', 'ab_visibility', 'ab_viewport', 'ab_open_tabs', 'ab_new_tab', 'ab_tab_info', 'ab_navigate',
-  'ab_screenshot', 'ab_screencast', 'ab_ax_state', 'ab_claim_tab', 'ab_cdp', 'ab_download_open', 'ab_read_urls',
+  'ab_screenshot', 'ab_screencast', 'ab_ax_state', 'ab_ax_action', 'ab_claim_tab', 'ab_cdp', 'ab_download_open', 'ab_read_urls', 'ab_upload_file',
   'ab_confirm', 'ab_webmcp', 'ab_audit', 'ab_login', 'ab_credentials', 'browser_eval',
   'cua_status', 'cua_windows', 'cua_ax_tree', 'cua_screenshot', 'cua_click', 'cua_set_value', 'cua_action',
   'cua_select_text', 'cua_paste', 'cua_scroll', 'cua_drag',
@@ -271,6 +271,150 @@ test('browser_eval：console 收集 / 未捕获异常返回 error+stack', async 
     const parsed = JSON.parse(err.content.find((c) => c.type === 'text').text);
     assert.match(parsed.error, /boom/);
     assert.ok(parsed.stack);
+  } finally { await s.close(); }
+});
+
+// ---- code mode：browser_eval 的脚本里直接调任一 MCP 工具（tools.list / tools.call）----
+
+test('code mode：tools.list() 含 ab_* 与 cua_*、不含 browser_eval', async () => {
+  const s = await startMcpStack();
+  try {
+    const r = await s.callJson('browser_eval', {
+      code: `
+        const list = tools.list();
+        const names = list.map((t) => t.name);
+        return {
+          count: names.length,
+          hasStatus: names.includes('ab_status'),
+          hasCua: names.some((n) => n.startsWith('cua_')),
+          hasEval: names.includes('browser_eval'),
+          statusDesc: (list.find((t) => t.name === 'ab_status') || {}).description,
+        };
+      `,
+    });
+    assert.equal(r.result.hasStatus, true);
+    assert.equal(r.result.hasCua, true, 'cua_* 也应登记（它们同样走 server.registerTool）');
+    assert.equal(r.result.hasEval, false, 'browser_eval 不列出来（不能在脚本里再调自己）');
+    assert.equal(r.result.count, ALL_TOOLS.length - 1, '除 browser_eval 外的全部工具');
+    assert.match(r.result.statusDesc, /服务|三种状态/);
+  } finally { await s.close(); }
+});
+
+test('code mode：await tools.call("ab_status") 返回解析后的对象', async () => {
+  const s = await startMcpStack();
+  try {
+    const r = await s.callJson('browser_eval', {
+      code: `const st = await tools.call('ab_status', {}); return { mode: st.mode, browsers: st.browsers.length };`,
+    });
+    assert.equal(r.result.mode, 'unknown');
+    assert.equal(r.result.browsers, 1);
+    // 缺省参数也能调
+    const r2 = await s.callJson('browser_eval', { code: `const st = await tools.call('ab_status'); return st.mode;` });
+    assert.equal(r2.result, 'unknown');
+  } finally { await s.close(); }
+});
+
+test('code mode：未知工具 / 调 browser_eval 自己 → 脚本里抛错', async () => {
+  const s = await startMcpStack();
+  try {
+    const unknown = await s.callJson('browser_eval', {
+      code: `try { await tools.call('no_such_tool'); return 'no-throw'; } catch (e) { return e.message; }`,
+    });
+    assert.match(unknown.result, /unknown tool/);
+    assert.match(unknown.result, /no_such_tool/);
+
+    const self = await s.callJson('browser_eval', {
+      code: `try { await tools.call('browser_eval', { code: '1' }); return 'no-throw'; } catch (e) { return e.message; }`,
+    });
+    assert.match(self.result, /browser_eval/);
+    assert.match(self.result, /不能/);
+  } finally { await s.close(); }
+});
+
+test('code mode：工具报错能被脚本 try/catch 接住（e.message 有内容）', async () => {
+  // 伪扩展对 tab_info 一律回"没这个标签页" → ab_tab_info 的 guard 转成结构化错误 → tools.call 抛
+  const s = await startMcpStack({
+    handlers: { tab_info: () => ({ __error: { code: -32002, message: 'no tab 999999' } }) },
+  });
+  try {
+    const r = await s.callJson('browser_eval', {
+      code: `
+        try { await tools.call('ab_tab_info', { tabId: 999999 }); return { caught: false }; }
+        catch (e) { return { caught: true, message: e.message, code: e.code }; }
+      `,
+    });
+    assert.equal(r.result.caught, true);
+    assert.match(r.result.message, /no tab 999999/);
+    assert.equal(r.result.code, -32002, '错误码原样挂到 Error 上');
+  } finally { await s.close(); }
+});
+
+test('code mode：策略照样生效（黑名单网址被拦，命令不到扩展）', async () => {
+  const s = await startMcpStack();
+  try {
+    const r = await s.callJson('browser_eval', {
+      code: `const out = await tools.call('ab_new_tab', { url: 'chrome://settings/autofill' }); return out;`,
+    });
+    assert.equal(r.result.blocked, true);
+    assert.match(r.result.reason, /blocked by policy/);
+    assert.ok(!s.mock.calls.some((c) => c.method === 'tab_create'), '被拦的命令不应到达扩展');
+  } finally { await s.close(); }
+});
+
+test('code mode：工具返回的图片 → shot.images；nodeRepl.emitImage 后 browser_eval 返回里多一个图片内容项', async () => {
+  const s = await startMcpStack();
+  try {
+    const { tabId } = await s.callJson('ab_new_tab', {});
+    const res = await s.call('browser_eval', {
+      code: `
+        const shot = await tools.call('ab_screenshot', { tabId: ${tabId} });
+        nodeRepl.write(String(shot.images.length));
+        nodeRepl.emitImage(shot.images[0]);
+        return { mime: shot.images[0].mimeType, data: shot.images[0].data };
+      `,
+    });
+    assert.ok(!res.isError, JSON.stringify(res.content));
+    const parsed = JSON.parse(res.content.find((c) => c.type === 'text').text);
+    assert.equal(parsed.output, '1');
+    assert.equal(parsed.result.mime, 'image/png');
+    assert.equal(parsed.result.data, REAL_PNG_B64, '与假扩展给的 dataBase64 一致');
+    const img = res.content.find((c) => c.type === 'image');
+    assert.ok(img, 'emitImage 的图应出现在 browser_eval 返回里');
+    assert.equal(img.mimeType, 'image/png');
+    assert.equal(img.data, REAL_PNG_B64);
+
+    const bad = await s.callJson('browser_eval', {
+      code: `try { nodeRepl.emitImage({}); return 'no-throw'; } catch (e) { return e.message; }`,
+    });
+    assert.match(bad.result, /emitImage/);
+  } finally { await s.close(); }
+});
+
+test('code mode：tools.call 先按工具的参数规则校验（不对就抛错、处理函数不执行）', async () => {
+  const s = await startMcpStack();
+  try {
+    const { tabId } = await s.callJson('ab_new_tab', {});
+    const before = s.mock.calls.filter((c) => c.method === 'tab_info').length;
+
+    // ① 参数不对：抛错（消息点名工具与字段），处理函数不执行
+    const bad = await s.callJson('browser_eval', {
+      code: `try { await tools.call('ab_tab_info', { tabId: 'not-a-number' }); return 'no-throw'; } catch (e) { return e.message; }`,
+    });
+    assert.match(bad.result, /tools\.call: 参数不符合工具 "ab_tab_info" 的要求/);
+    assert.match(bad.result, /tabId/);
+    assert.equal(s.mock.calls.filter((c) => c.method === 'tab_info').length, before, '校验没过，处理函数不应执行');
+
+    // ② 参数正确：照常工作
+    const ok = await s.callJson('browser_eval', {
+      code: `const info = await tools.call('ab_tab_info', { tabId: ${tabId} }); return info.title;`,
+    });
+    assert.equal(ok.result, 'Mock Page');
+
+    // ③ 没有必填参数的工具传 {}：照常工作
+    const open = await s.callJson('browser_eval', {
+      code: `const o = await tools.call('ab_open_tabs', {}); return o.tabs.length;`,
+    });
+    assert.equal(open.result, 1);
   } finally { await s.close(); }
 });
 
@@ -554,4 +698,104 @@ test('ab_audit：批准动作后 policy_approve 也入流水', async () => {
     assert.equal(r.total, 1);
     assert.match(r.entries[0].paramsLite.description, /downloadId=9/);
   } finally { await s.close(); }
+});
+
+test('browser_eval 里绕路也过策略门：带黑名单网址开标签页被拦、通用通道拿不到确认放行', async () => {
+  // 2026-12-09 真实运行证实：browser_eval 拿到的接口与 36 个工具同源，原先却能绕过全部确认
+  // （同一个需确认的命令，走工具要确认，走脚本里的通用通道直接放行）。
+  const BLOCKED = 'chrome://settings/passwords';
+  const s = await startMcpStack();
+  try {
+    const r = await s.callJson('browser_eval', {
+      code: `
+        const b = agent.browsers.getDefault();
+        const out = {};
+        try { await b.tabs.new({ url: ${JSON.stringify(BLOCKED)} }); out.newTab = '放行'; }
+        catch (e) { out.newTab = e.code; }
+        const tab = b.tabs.get(1);
+        try { await tab._cmd('download_open', { downloadId: 7 }); out.download = '放行'; }
+        catch (e) { out.download = e.needsConfirmation ? '要求先确认' : e.code; }
+        try { await tab._cmd('tab_cdp_call', { tabId: 1, method: 'Fetch.enable', params: {} }); out.cdp = '放行'; }
+        catch (e) { out.cdp = e.needsConfirmation ? '要求先确认' : e.code; }
+        return out;
+      `,
+    });
+    assert.deepEqual(r.result, { newTab: 'POLICY_BLOCKED', download: '要求先确认', cdp: '要求先确认' });
+    assert.ok(!s.mock.calls.some((c) => c.method === 'tab_create' && c.params.url === BLOCKED), '被拦的命令不应到达扩展');
+    assert.equal(s.mock.calls.filter((c) => c.method === 'download_open').length, 0, '未确认的命令不应到达扩展');
+    assert.equal(s.mock.calls.filter((c) => c.method === 'tab_cdp_call').length, 0, '未确认的命令不应到达扩展');
+  } finally { await s.close(); }
+});
+
+test('ab_ax_action：对无障碍树里的元素执行动作（扩展早就实现了，此前没开放成工具）', async () => {
+  // ab_ax_state 的说明一直写着"含元素索引，供 ax 动作定位"，却没有能用的动作工具。
+  const s = await startMcpStack();
+  /** 参数不合法时 MCP 层可能直接抛错，也可能回 isError 结果——两种都算"被拦下"。 */
+  const callAny = async (name, args) => { try { return await s.call(name, args); } catch (err) { return { isError: true, thrown: err }; } };
+  try {
+    const { tabId } = await s.callJson('ab_new_tab', {});
+    assert.deepEqual(await s.callJson('ab_ax_action', { tabId, action: 'click', elementIndex: 3 }), { ok: true, tabId });
+    let call = s.mock.calls.filter((c) => c.method === 'tab_ax_action').at(-1);
+    assert.deepEqual(call.params, { tabId, action: 'click', elementIndex: 3 });
+
+    await s.callJson('ab_ax_action', { tabId, action: 'focus', elementIndex: 5, text: '你好' });
+    call = s.mock.calls.filter((c) => c.method === 'tab_ax_action').at(-1);
+    assert.deepEqual(call.params, { tabId, action: 'focus', elementIndex: 5, text: '你好' });
+
+    assert.equal((await callAny('ab_ax_action', { tabId, action: 'delete', elementIndex: 1 })).isError, true, '不认识的动作应报错');
+    assert.equal((await callAny('ab_ax_action', { tabId, action: 'click', elementIndex: -1 })).isError, true, '负数编号应报错');
+    assert.equal(s.mock.calls.filter((c) => c.method === 'tab_ax_action').length, 2, '无效调用不应到达扩展');
+  } finally { await s.close(); }
+});
+
+test('ab_upload_file：首次要求确认 → ab_confirm → 带令牌放行；文件不存在、目标不是文件选择框时报错且不发命令', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ab-upload-mcp-'));
+  const file = join(dir, '简历.pdf');
+  writeFileSync(file, 'x');
+  const s = await startMcpStack({
+    // 伪扩展：定位到 #wrong 时回"不是文件选择框"，其余正常
+    handlers: {
+      tab_set_files: (p) => (p.selector.value === '#wrong'
+        ? { __error: { code: -32602, message: 'tab_set_files: target element is not <input type=file>' } }
+        : { ok: true, files: p.files.length }),
+    },
+  });
+  /** 出错时的结果文本（guard 统一回 {error, code}）。 */
+  const errText = async (args) => {
+    const res = await s.call('ab_upload_file', args);
+    assert.equal(res.isError, true, JSON.stringify(res.content));
+    return JSON.parse(res.content.find((c) => c.type === 'text').text);
+  };
+  const uploadCalls = () => s.mock.calls.filter((c) => c.method === 'tab_set_files');
+  try {
+    const { tabId } = await s.callJson('ab_new_tab', {});
+    const selector = { kind: 'css', value: 'input[type=file]' };
+
+    // 第一次：要确认，说明里带文件名，命令不出门
+    const need = await s.callJson('ab_upload_file', { tabId, selector, filePaths: [file] });
+    assert.equal(need.needConfirmation, true);
+    assert.match(need.description, /简历\.pdf/);
+    assert.ok(need.token);
+    assert.equal(uploadCalls().length, 0, '未确认的上传不应到达扩展');
+
+    // 批准后带令牌重试：放行
+    await s.callJson('ab_confirm', { token: need.token });
+    assert.deepEqual(await s.callJson('ab_upload_file', { tabId, selector, filePaths: [file], confirmationToken: need.token }), { ok: true, tabId, files: [file] });
+    assert.deepEqual(uploadCalls().map((c) => c.params), [{ tabId, selector, files: [file] }]);
+
+    // 文件不存在：服务端先拦，报错指名道姓，命令不出门
+    const missing = await errText({ tabId, selector, filePaths: [join(dir, 'nope.txt')] });
+    assert.match(missing.error, /file not found/);
+    assert.match(missing.error, /nope\.txt/);
+    assert.equal(uploadCalls().length, 1, '文件不存在时不应发命令');
+
+    // 扩展端报"目标不是文件选择框"：原样带错误码回给模型
+    const wrong = { kind: 'css', value: '#wrong' };
+    const need2 = await s.callJson('ab_upload_file', { tabId, selector: wrong, filePaths: [file] });
+    await s.callJson('ab_confirm', { token: need2.token });
+    const ext = await errText({ tabId, selector: wrong, filePaths: [file], confirmationToken: need2.token });
+    assert.equal(ext.code, -32602);
+    assert.match(ext.error, /input type=file/);
+    assert.equal(uploadCalls().length, 2, '扩展端拒绝后没有重发');
+  } finally { await s.close(); rmSync(dir, { recursive: true, force: true }); }
 });

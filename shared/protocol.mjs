@@ -81,10 +81,19 @@ export const COMMANDS = {
 
   // locator-style queries (implemented over Runtime.evaluate in extension)
   locator_count: { params: { tabId: 'number', selector: 'object' }, returns: { count: 'number' } },
-  locator_action: { params: { tabId: 'number', selector: 'object', action: 'string', value: 'string?' }, returns: { ok: 'boolean', value: 'any' } },
+  // locator_action：timeoutMs 可选——0 = 不等待（同步执行）；正整数 = 等元素可操作的上限毫秒
+  // （缺省 5000，由扩展的 __abWait 每 100ms 复查）。失败时 returns 里的 error/errorCode 让
+  // 服务端能报出原因（errorCode='TIMEOUT' 表示等超时；否则为 TAB_NOT_FOUND 等错误码）。
+  locator_action: {
+    params: { tabId: 'number', selector: 'object', action: 'string', value: 'string?', timeoutMs: 'number?' },
+    returns: { ok: 'boolean', value: 'any', error: 'string?', errorCode: 'string?' },
+  },
   locator_snapshot: { params: { tabId: 'number' }, returns: { html: 'string' } },
   // 元素级截图：__abQuery 找第一个元素 → scrollIntoView → 按其 getBoundingClientRect 裁剪截图
   element_screenshot: { params: { tabId: 'number', selector: 'object' }, returns: { dataBase64: 'string' } },
+  // 文件上传（ab_upload_file / Locator.setInputFiles）：定位器找到 <input type=file> →
+  // DOM.setFileInputFiles。本机文件交给网页 = 数据外发，服务端策略门默认要求人工确认。
+  tab_set_files: { params: { tabId: 'number', selector: 'object', files: 'string[]' }, returns: { ok: 'boolean', files: 'number' } },
 
   // raw CDP passthrough (scoped to attached tab)
   tab_cdp_call: { params: { tabId: 'number', method: 'string', params: 'object?' }, returns: { result: 'any' } },
@@ -148,6 +157,8 @@ export const ERR = {
   NOT_ATTACHED: -32005,
   NAVIGATION_BLOCKED: -32006,
   POLICY_BLOCKED: -32007,   // confirmation/safety gate
+  NO_BROWSER: -32008,       // 前端模式：后台活着，但没有浏览器扩展连上来
+  BROWSER_NOT_FOUND: -32009, // 指定的浏览器（browserId）不在线：不是"标签页不存在"
   WEBMCP_UNSUPPORTED: -32011, // browser has no WebMCP CDP domain (needs newer Chrome / experimental flag)
 };
 
@@ -156,14 +167,30 @@ export const ERR = {
 // 第二个 mcp-entry 进程发现端口被既有 service 占用（EADDRINUSE）时，以「前端」身份
 // 连上既有 service 共用浏览器（README 的多实例承诺）。线缆约定：
 //   frontend -> service（必须是该连接的第一条请求）:
-//     {jsonrpc:"2.0", id:N, method:"mcp/hello"} → 回 {ok:true, protocol:1}
+//     {jsonrpc:"2.0", id:N, method:"mcp/hello"}
+//     → {ok:true, protocol:1, browsers:[…], features:["browserSelect"]}
+//       browsers 是那一刻的浏览器名单快照（会过期）；features 是后台支持的能力——
+//       v1.1.3 及之前的旧后台没有 features、不认识 browserId，前端据此区分。
 //   frontend -> service（命令代理）:
-//     {jsonrpc:"2.0", id:N, method:"mcp/cmd", params:{command, params}}
-//     → service 取第一个活跃浏览器连接执行，结果/错误原样回传（保留错误 code）；
-//       无浏览器连接时回 {code:-32002, message:"no browser connected"}。
+//     {jsonrpc:"2.0", id:N, method:"mcp/cmd", params:{command, params, browserId?}}
+//     → service 路由：带 browserId 就按 id 找那台浏览器（找不到回 BROWSER_NOT_FOUND
+//       -32009）；不带 = 第一个活跃浏览器。结果/错误原样回传（保留错误 code）；
+//       无浏览器连接时回 {code:-32008 (NO_BROWSER), message:"no browser connected"}
+//       （v1.1.3 及之前借用的是 -32002，与 TAB_NOT_FOUND 撞号，排查时误导；新前端收到旧
+//       service 的 -32002 + "no browser connected" 也按"没有浏览器"处理）。
+//       旧后台会无视 browserId、一律发给第一个活跃浏览器——所以新前端遇到没有
+//       browserSelect 能力的旧后台时，宁可报错也不带 browserId 发命令（避免悄悄用错浏览器）。
+//   frontend -> service（实时浏览器名单）:
+//     {jsonrpc:"2.0", id:N, method:"mcp/browsers"} → {ok:true, browsers:[{instanceId, family, …}]}
+//     前端按这份名单对齐本地连接（每台浏览器一条，命令带各自的 id）；后台没浏览器时
+//     本地留一条不带 id 的占位连接（命令照样发给后台裁决），判断"到底有没有浏览器"
+//     要以这份实时名单为准（ab_status / ab_list_browsers）。
 // 事件通知（page/lease 等）v1 不向前端转发（前端只用请求-响应）。
 export const FRONTEND_HELLO = 'mcp/hello';
 export const FRONTEND_CMD = 'mcp/cmd';
+export const FRONTEND_BROWSERS = 'mcp/browsers';
+/** mcp/hello 应答 features 里的一项：后台支持按 browserId 路由 mcp/cmd。 */
+export const FRONTEND_FEATURE_BROWSER_SELECT = 'browserSelect';
 
 // Lease record shape (persisted in chrome.storage.session):
 // { tabId, sessionId, turnId, instanceId, origin: 'agent'|'user',

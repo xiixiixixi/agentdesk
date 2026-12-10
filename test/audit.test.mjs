@@ -253,6 +253,23 @@ test('关闭开关：host-config.json 的 auditDisabled:true 生效', () => {
   rmSync(cfg, { force: true });
 });
 
+test('关闭开关：端口文件放在固定位置 ~/.agentdesk/ 时，auditDisabled:true 同样生效', () => {
+  // npm 重装会把安装目录里的 host-config.json 冲掉；用户自己加的开关写在固定位置那份里才留得住，
+  // 读开关时也得认它（位置规则见 shared/config-paths.mjs）
+  const agentdeskHome = mkdtempSync(join(tmpdir(), 'ab-audit-home-'));
+  writeFileSync(join(agentdeskHome, 'host-config.json'), JSON.stringify({ servicePort: 7331, auditDisabled: true }));
+  const prev = process.env.AGENTDESK_HOME;
+  process.env.AGENTDESK_HOME = agentdeskHome;
+  try {
+    assert.equal(createAudit({ dir: tmpAuditDir() }).disabled, true);
+    writeFileSync(join(agentdeskHome, 'host-config.json'), JSON.stringify({ servicePort: 7331 }));
+    assert.equal(createAudit({ dir: tmpAuditDir() }).disabled, false);
+  } finally {
+    if (prev === undefined) delete process.env.AGENTDESK_HOME; else process.env.AGENTDESK_HOME = prev;
+    rmSync(agentdeskHome, { recursive: true, force: true });
+  }
+});
+
 test('审计失败不影响主流程：目录被占成只读文件时 record 静默吞错', () => {
   const blocker = join(tmpdir(), `ab-audit-block-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   writeFileSync(blocker, 'not a dir'); // 同名文件挡住 mkdirSync
@@ -260,4 +277,41 @@ test('审计失败不影响主流程：目录被占成只读文件时 record 静
   assert.doesNotThrow(() => audit.record('tab_close', { tabId: 1 }));
   assert.equal(existsSync(blocker), true); // 原文件原样
   rmSync(blocker, { force: true });
+});
+
+test('tab_ax_action 留痕：记动作与元素编号；输入的文字记 [redacted]（可能含密码）', async () => {
+  // 无障碍动作是"对网页动手"（点击/输入），开放成工具的同时必须进审计白名单。
+  const s = await startStack();
+  try {
+    const tab = await s.api.browsers.getDefault().tabs.new({});
+    await tab.ax.action('click', { elementIndex: 3 });
+    await tab.ax.action('focus', { elementIndex: 4, text: 'hunter2-secret' });
+    const ax = readEntries(s.dir).filter((e) => e.cmd === 'tab_ax_action');
+    assert.deepEqual(ax.map((e) => [e.tabId, e.paramsLite, e.redacted === true]), [
+      [tab.id, { action: 'click', elementIndex: 3 }, false],
+      [tab.id, { action: 'focus', elementIndex: 4, text: '[redacted]' }, true],
+    ]);
+    assert.ok(!readAllText(s.dir).includes('hunter2-secret'), '输入的文字明文不入档');
+  } finally { s.mock.close(); await s.manager.stop(); }
+});
+
+test('tab_set_files 留痕：记定位器、文件个数和文件名（不含完整目录）', async () => {
+  // 上传是"把本机文件交出去"，必须能事后查到传了什么、传到哪个标签页。
+  const s = await startStack();
+  const dir = mkdtempSync(join(tmpdir(), 'ab-upload-audit-'));
+  const file = join(dir, '合同.pdf');
+  writeFileSync(file, 'x');
+  try {
+    const tab = await s.api.browsers.getDefault().tabs.new({});
+    const input = tab.playwright.css('input[type=file]');
+    let token;
+    await assert.rejects(input.setInputFiles([file]), (err) => { token = err.token; return err.needsConfirmation === true; });
+    assert.equal(readEntries(s.dir).filter((x) => x.cmd === 'tab_set_files').length, 0, '未确认的上传不留痕（命令没发出）');
+    assert.equal(s.policy.approve(token).ok, true);
+    await input.setInputFiles([file], { confirmationToken: token });
+    const e = readEntries(s.dir).filter((x) => x.cmd === 'tab_set_files');
+    assert.deepEqual(e.map((x) => [x.tabId, x.paramsLite]), [
+      [tab.id, { selector: { kind: 'css', value: 'input[type=file]' }, fileCount: 1, files: ['合同.pdf'] }],
+    ]);
+  } finally { s.mock.close(); await s.manager.stop(); rmSync(dir, { recursive: true, force: true }); }
 });

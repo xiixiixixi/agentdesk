@@ -21,10 +21,8 @@
 // 参数解析直接复用 service.mjs 导出的 parseArgs。
 
 import process from 'node:process';
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { dirname, resolve } from 'node:path';
 import { isMain } from '../shared/is-main.mjs';
+import { resolveServicePort } from '../shared/config-paths.mjs';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { ConnectionManager } from './connection.mjs';
 import { RemoteFrontend } from './remote-frontend.mjs';
@@ -65,13 +63,9 @@ export async function main(argv = process.argv.slice(2)) {
   }
 
   // ---- 端口决定（与 service.mjs 保持同步） ----
-  // 优先级：--port 参数 > setup.mjs 写入的 host/host-config.json（浏览器宿主按它连入）> 默认 7331
-  if (!argv.includes('--port')) {
-    try {
-      const cfg = JSON.parse(readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../host/host-config.json'), 'utf8'));
-      if (Number.isInteger(cfg.servicePort) && cfg.servicePort > 0 && cfg.servicePort < 65536) args.port = cfg.servicePort;
-    } catch { /* 无配置文件则用默认端口 */ }
-  }
+  // 优先级：--port 参数 > host-config.json（固定位置 ~/.agentdesk/ 优先，其次安装目录里的
+  // 旧位置；规则见 shared/config-paths.mjs）> 默认 7331
+  if (!argv.includes('--port')) args.port = resolveServicePort(null);
   const audit = createAudit(); // 审计日志（host-config auditDisabled:true / CAB_AUDIT=off 可关；frontend 与 service 落盘同一目录）
   const policy = loadPolicy(args.policy, { audit });
 
@@ -96,9 +90,20 @@ export async function main(argv = process.argv.slice(2)) {
   // ---- 组装 api / MCP 面（两种模式共用；前端模式下 policy 在本进程本地生效） ----
   const getConnections = () => (manager ? manager.liveConnections() : remoteFrontend.liveConnections());
   const api = createAgentApi(getConnections, { policy });
-  const serviceInfo = { mode: manager ? 'service' : 'frontend', startedAt: Date.now(), port: args.port };
+  // mode 现算而不是启动时记死：断线恢复后身份会变（前端可能顶上成为后台，见下面的
+  // scheduleRecovery）。2026-12-09 真机验证：顶上之后日志写"已接管为 service 模式"，
+  // ab_status 却还报 frontend —— 体检工具本身说了假话。
+  const serviceInfo = {
+    get mode() { return manager ? 'service' : 'frontend'; },
+    startedAt: Date.now(),
+    port: args.port,
+  };
   const credentials = createCredentials(); // 凭据仓（ab_login；非 macOS 时 supported=false，工具诚实报不支持）
-  const server = buildMcpServer({ api, policy, connections: getConnections, serviceInfo, audit, credentials });
+  const server = buildMcpServer({
+    api, policy, connections: getConnections, serviceInfo, audit, credentials,
+    // 前端模式：体检类工具按后台的实时浏览器名单来报（本地只有一条占位连接，不作数）
+    browserSnapshot: () => (remoteFrontend ? remoteFrontend.snapshot() : null),
+  });
   const transport = new StdioServerTransport();
   await server.connect(transport);
 

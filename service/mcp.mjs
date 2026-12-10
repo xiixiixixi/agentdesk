@@ -8,16 +8,19 @@
 //     无障碍树/认领/CDP/下载确认/批量读页/视口/凭据仓（ab_login 凭据只在本机流转，
 //     不进模型），全部过策略门；
 //   - browser_eval：REPL 型工具，node:vm 沙箱内执行 JS，注入 `agent`（createAgentApi
-//     的返回对象，即可写 `const t = await (await agent.browsers.getDefault()).tabs.new()`）
-//     与 `nodeRepl.write(x)`（收集输出）；不注入 require；console.* 一并收集。
+//     的返回对象，即可写 `const t = await (await agent.browsers.getDefault()).tabs.new()`）、
+//     `tools`（code mode：tools.list() / await tools.call(name, args) 直接调用任一 MCP 工具）、
+//     `nodeRepl.write(x)`（收集输出）与 `nodeRepl.emitImage({data, mimeType})`（把图片加进本次返回）；
+//     不注入 require；console.* 一并收集。
 //
 // 沙箱边界（诚实声明，README 同步写明）：这是本地受信工具。vm 隔离只覆盖同步执行段
 // （干净上下文，无 require/process/Buffer 等 Node 全局），async 续段在宿主事件循环执行；
 // 不做严格沙箱逃逸防护（例如经注入对象的原型链可回到宿主——受信场景接受）。
 //
-// 确认流注意：policy 的确认 token 是一次性的（使用即焚）。api.mjs 的 cdp.send 内部会
-// 自行调用 policy.check 并消费 token，因此 ab_cdp 不在工具层预检策略、而是透传
-// confirmationToken 并把 api 抛出的 needsConfirmation 错误转成结构化结果；
+// 确认流注意：policy 的确认 token 是一次性的（使用即焚），且只对批准时的那个动作有效。
+// api.mjs 的所有出站命令（含 cdp.send）都经唯一出口 send() 过策略门并在那里消费 token，
+// 因此 ab_cdp 不在工具层预检策略、而是透传 confirmationToken 并把 api 抛出的 needsConfirmation
+// 错误转成结构化结果；
 // ab_download_open 没有对应 api 路径，由工具层直接走 policy + connection.cmd。
 
 import { readFileSync } from 'node:fs';
@@ -25,12 +28,31 @@ import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { z } from 'zod';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { CDP_ALLOWLIST } from '../shared/protocol.mjs';
+import { CDP_ALLOWLIST, ERR } from '../shared/protocol.mjs';
+import { describeBrowser, noBrowserError } from './api.mjs';
 import { Locator } from './locator.mjs';
 import { createLogin } from './login.mjs';
 import { createCua, registerCuaTools } from './cua.mjs';
 
 const EVAL_TIMEOUT_MS = 30_000;
+
+/** "没有浏览器"时附在工具输出里的排查提示（错误码统一 NO_BROWSER；前端模式和 service 模式同一个）。 */
+const NO_BROWSER_HINT = '排查：① 浏览器开着吗、扩展加载了吗（chrome://extensions 无红色报错）② 配对文件在吗（npm run doctor 一条命令体检；缺失就重跑 setup，或用 --config-only 只补配对文件，后台不用重启）③ 端口对得上吗';
+
+/** 指定的浏览器不在线时附在工具输出里的提示（错误码 BROWSER_NOT_FOUND）。 */
+const BROWSER_NOT_FOUND_HINT = '指定的浏览器不在线（或 ID 不对）。先跑 ab_list_browsers 看当前在线的浏览器和它们的 id，再从中选。';
+
+/**
+ * 后台还是旧版本时「指定浏览器」的错误。旧后台（v1.1.3 及之前）不认识 browserId，会无视
+ * 指定、悄悄把命令发给排第一的浏览器——照发就是用错浏览器（两台登录的账号可能不同），
+ * 所以宁可报错也不发。错误码沿用后台回答 mcp/browsers 时的"方法不存在"（-32601），
+ * 说明这个判断的来路。
+ */
+function oldBackendError(browserId) {
+  const e = new Error(`后台还是旧版本，不支持指定浏览器：它不认识 browserId=${browserId}，会照样发给排第一的浏览器。为避免用错浏览器，这条命令没有发出。→ 重启后台后即可指定；现在去掉 browserId 可用默认浏览器。`);
+  e.code = ERR.METHOD_NOT_FOUND;
+  return e;
+}
 
 // 版本号单一事实来源：package.json（npm 发版/源码一致）
 const PKG = JSON.parse(readFileSync(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8'));
@@ -44,11 +66,24 @@ function textResult(payload, isError = false) {
   return isError ? { content, isError: true } : { content };
 }
 
-/** JS Error → 可读 payload；有 .code 时保留（LEASE_CONFLICT/TAB_NOT_FOUND 等线缆码）。 */
+/** JS Error → 可读 payload；有 .code 时保留（LEASE_CONFLICT/TAB_NOT_FOUND/NO_BROWSER 等线缆码）。 */
 function errPayload(err) {
   const p = { error: String((err && err.message) || err) };
   if (err && err.code !== undefined) p.code = err.code;
+  if (err && err.code === ERR.NO_BROWSER) p.hint = NO_BROWSER_HINT;
+  else if (err && err.code === ERR.BROWSER_NOT_FOUND) p.hint = BROWSER_NOT_FOUND_HINT;
   return p;
+}
+
+/**
+ * 把 registerTool 的 inputSchema 变成可校验的 zod 规则对象。
+ * SDK 接受两种写法：'字段名 → 规则' 的原始对象（本仓库的工具都用这种），或完整的 ZodType。
+ * code mode 的 tools.call 用它先把参数校验一遍，与正式调用保持一致。
+ */
+function compileToolSchema(inputSchema) {
+  if (!inputSchema) return null;
+  if (inputSchema instanceof z.ZodType) return inputSchema;
+  return z.object(inputSchema);
 }
 
 /** connections 参数归一化：支持 () => conns / ConnectionManager / 数组。 */
@@ -76,7 +111,7 @@ function fmtValue(v) {
 }
 
 /**
- * 构建 MCP 服务器（21 个浏览器工具 + 9 个 cua_* 屏幕操作工具）。
+ * 构建 MCP 服务器（23 个浏览器工具 + 15 个 cua_* 屏幕操作工具，共 38 个）。
  * @param {{api: object, policy?: object|null, connections?: Function|object|Array|null, audit?: object|null, credentials?: object|null, cua?: object|null}} opts
  *   api         —— createAgentApi 的返回值（必填）
  *   policy      —— service/policy.mjs 的 Policy 实例（缺省时跳过工具层策略，api 层仍可能拦）
@@ -84,8 +119,10 @@ function fmtValue(v) {
  *   audit       —— service/audit.mjs 的审计实例（ab_audit 查询用；缺省时该工具报未装配）
  *   credentials —— service/credentials.mjs 的凭据仓句柄（ab_login/ab_credentials 用；缺省时报不支持）
  *   cua         —— service/cua.mjs 的 createCua() 返回值（缺省时在此构造；测试注入 fake）
+ *   browserSnapshot —— 仅前端模式注入：() => Promise<{browsers, live}>（remote-frontend 的
+ *                snapshot()）。前端本地只有一条占位连接，判断"有没有浏览器"要以它为准。
  */
-export function buildMcpServer({ api, policy = null, connections = null, serviceInfo = null, audit = null, credentials = null, cua = null } = {}) {
+export function buildMcpServer({ api, policy = null, connections = null, serviceInfo = null, audit = null, credentials = null, cua = null, browserSnapshot = null } = {}) {
   if (!api || typeof api.browsers?.getDefault !== 'function') {
     throw new TypeError('buildMcpServer requires { api } — createAgentApi() 的返回对象');
   }
@@ -96,6 +133,20 @@ export function buildMcpServer({ api, policy = null, connections = null, service
     { name: 'agentdesk', version: PKG.version },
     { capabilities: { logging: {} } },
   );
+  // ---- code mode（任务 D）----
+  // 包一层 registerTool，把每个工具的说明与 handler 记进索引；browser_eval 的脚本里
+  // 就能用 tools.call(name, args) 直接调任一工具，不必在工具之间来回切换。
+  // registerCuaTools 也走 server.registerTool，所以 cua_* 会被一起登记。
+  const toolIndex = new Map(); // name -> { description, schema, run }（run 是已过 guard 的 handler）
+  const registerToolRaw = server.registerTool.bind(server);
+  server.registerTool = (name, config, handler) => {
+    toolIndex.set(name, {
+      description: (config && typeof config.description === 'string') ? config.description : '',
+      schema: compileToolSchema(config && config.inputSchema),
+      run: handler,
+    });
+    return registerToolRaw(name, config, handler);
+  };
   const loginFlow = createLogin({ credentials, audit }); // ab_login 流程（credentials 为 null 时由工具层先拦）
   // 屏幕操作（CUA）工具族：与浏览器链路同一进程；懒探测（构造零开销，首次调用才 spawn）
   const cuaCtx = cua ?? createCua({ audit, policy });
@@ -131,12 +182,28 @@ export function buildMcpServer({ api, policy = null, connections = null, service
 
   const policyCheck = (input, opts) => (policy ? policy.check(input, opts) : { allowed: true });
 
+  /**
+   * 当前该向用户报的浏览器名单，顺带刷新前端的本地连接名单（remote-frontend.snapshot 的副作用）。
+   * 前端模式下本地连接只是后台那一刻的影子——后台没有浏览器时是占位（这样浏览器后来连上时
+   * 命令才通得了），所以本地名单不能说明有没有浏览器：向后台要实时名单（mcp/browsers）。
+   * 2026-12-04 真机事故：占位连接被数成"1 台浏览器在线"，配对文件丢了五天没人发现。
+   * 不是前端模式 / 后台暂时问不到 → null（调用方退回本地名单）。
+   */
+  async function reportableBrowsers() {
+    if (typeof browserSnapshot !== 'function') return null;
+    try {
+      return await browserSnapshot();
+    } catch {
+      return null;
+    }
+  }
+
   /** 解析 tabId 到句柄：优先缓存；否则逐浏览器探测（tab.url() 缓存未命中会打 tab_info，第一个认账的赢）。 */
   async function resolveTab(tabId) {
     const hit = tabRegistry.get(tabId);
     if (hit && !hit.tab._closed) return hit;
     const list = api.browsers.list();
-    if (!list.length) { const e = new Error('no browser connected'); e.code = -32000; throw e; }
+    if (!list.length) throw noBrowserError();
     let lastErr = null;
     for (const info of list) {
       const browser = api.browsers.get(info.id);
@@ -156,20 +223,26 @@ export function buildMcpServer({ api, policy = null, connections = null, service
     try { return await fn(args); } catch (err) { return textResult(errPayload(err), true); }
   };
 
-  /** 按可选 browserId 选浏览器：不给 = 默认（第一个连上的）。id 来自 ab_list_browsers。 */
-  function pickBrowser(browserId) {
+  /**
+   * 按可选 browserId 选浏览器：不给 = 默认（第一个连上的）。id 来自 ab_list_browsers。
+   * 前端模式先向后台要一次实时名单：浏览器可能在 AI 连上后台之后才连入，不刷新就会对着
+   * 过期的本地名单报"找不到浏览器"。后台还是旧版本（要不到实时名单）时不能指定浏览器——
+   * 旧后台会无视指定、悄悄发给排第一的浏览器，所以直接报错（见 oldBackendError）。
+   */
+  async function pickBrowser(browserId) {
+    const snap = await reportableBrowsers();
     if (browserId === undefined || browserId === null || browserId === '') {
       const list = api.browsers.list();
-      if (!list.length) {
-        const e = new Error('no browser connected（服务活着，但没有浏览器扩展连上来）。排查：① 浏览器开着吗、扩展加载了吗（chrome://extensions 无红色报错）② 本机跑过 npm run setup 吗（没跑过就没有通信清单，扩展永远连不上）③ 端口对得上吗（npm run doctor 一条命令体检）');
-        e.code = -32000;
-        throw e;
-      }
+      if (!list.length) throw noBrowserError();
       return api.browsers.getDefault();
     }
-    const b = api.browsers.get(browserId);
-    if (!b) { const e = new Error(`browser not found: ${browserId}（先跑 ab_list_browsers 看在线列表）`); e.code = -32002; throw e; }
-    return b;
+    if (snap && !snap.live) throw oldBackendError(browserId);
+    if (!api.browsers.list().some((b) => b.id === browserId)) {
+      const e = new Error(`browser not found: ${browserId}`);
+      e.code = ERR.BROWSER_NOT_FOUND;
+      throw e;
+    }
+    return api.browsers.get(browserId);
   }
 
   // ---- 0. ab_status（区分"服务活着没浏览器" vs "更深的问题"；来自实战场教训）----
@@ -178,22 +251,30 @@ export function buildMcpServer({ api, policy = null, connections = null, service
     description: '区分三种状态：服务正常且有浏览器在线 / 服务正常但没浏览器连入（浏览器侧断：查扩展加载与 npm run setup）/ 服务或前端模式异常。返回 {mode, port, uptimeSec, browsers, hint}。',
     inputSchema: {},
   }, guard(async () => {
-    const browsers = api.browsers.list();
+    const snap = await reportableBrowsers();
+    const browsers = snap ? snap.browsers.map(describeBrowser) : api.browsers.list();
     const mode = serviceInfo?.mode ?? 'unknown';
     const port = serviceInfo?.port ?? null;
     const uptimeSec = serviceInfo?.startedAt ? Math.round((Date.now() - serviceInfo.startedAt) / 1000) : null;
+    // 后台是旧版本、问不到实时名单时：名单是握手那一刻的，明说可能过期
+    const staleNote = snap && !snap.live ? '（后台是旧版本，无法实时确认；以上是连上后台那一刻的名单）' : '';
     const hint = browsers.length
-      ? `正常：${browsers.length} 台浏览器在线`
-      : '服务进程活着，但没有任何浏览器扩展连入 → 在目标浏览器确认扩展已从本机项目目录加载（chrome://extensions），并跑一次 npm run setup / npm run doctor';
+      ? `正常：${browsers.length} 台浏览器在线${staleNote}`
+      : `服务进程活着，但没有任何浏览器扩展连入${staleNote} → 在目标浏览器确认扩展已从本机项目目录加载（chrome://extensions），并跑一次 npm run setup / npm run doctor`;
     return textResult({ mode, port, uptimeSec, browsers, hint });
   }));
 
   // ---- 0b. ab_visibility（围观开关：把浏览器窗口带到面前/收起）----
-  const connFor = () => {
-    const cs = typeof connections === 'function' ? connections() : [];
-    if (!cs.length) { const e = new Error('no browser connected（先确认浏览器在线，ab_status 体检）'); e.code = -32000; throw e; }
+  /**
+   * 取「默认浏览器」的直连。前端模式先刷新名单：命令带目标浏览器的 id，而默认浏览器可能
+   * 已经换人（排第一的那台断开了）——不刷新就会照着旧名单去找已经下线的那台。
+   */
+  async function defaultConn() {
+    await reportableBrowsers();
+    const cs = liveConns(connections);
+    if (!cs.length) throw noBrowserError();
     return cs[0];
-  };
+  }
   server.registerTool('ab_visibility', {
     title: '显示/隐藏浏览器窗口',
     description: '控制浏览器窗口可见性。默认后台操作不抢焦点；用户想"围观"操作时调 set(true) 把窗口带到面前，结束再 set(false) 收起。action: get | set。',
@@ -202,9 +283,10 @@ export function buildMcpServer({ api, policy = null, connections = null, service
       visible: z.boolean().optional().describe('action=set 时必填：true 显示并聚焦 / false 最小化'),
     },
   }, guard(async ({ action, visible }) => {
-    if (action === 'get') return textResult(await connFor().cmd('browser_visibility_get', {}));
+    const conn = await defaultConn();
+    if (action === 'get') return textResult(await conn.cmd('browser_visibility_get', {}));
     if (visible === undefined) throw new Error('action=set 需要 visible: true|false');
-    await connFor().cmd('browser_visibility_set', { visible });
+    await conn.cmd('browser_visibility_set', { visible });
     return textResult({ ok: true, visible });
   }));
 
@@ -218,16 +300,17 @@ export function buildMcpServer({ api, policy = null, connections = null, service
       height: z.number().int().positive().optional().describe('action=set 时必填：高（像素）'),
     },
   }, guard(async ({ action, width, height }) => {
+    const conn = await defaultConn();
     if (action === 'get') {
-      const r = await connFor().cmd('browser_viewport_get', {});
+      const r = await conn.cmd('browser_viewport_get', {});
       return textResult({ viewport: r.viewport ?? null });
     }
     if (action === 'reset') {
-      await connFor().cmd('browser_viewport_reset', {});
+      await conn.cmd('browser_viewport_reset', {});
       return textResult({ ok: true, reset: true });
     }
     if (width === undefined || height === undefined) throw new Error('action=set 需要 width 与 height（正整数像素）');
-    await connFor().cmd('browser_viewport_set', { width, height });
+    await conn.cmd('browser_viewport_set', { width, height });
     return textResult({ ok: true, viewport: { width, height } });
   }));
 
@@ -236,14 +319,20 @@ export function buildMcpServer({ api, policy = null, connections = null, service
     title: '列出浏览器',
     description: '列出当前连接到 service 的浏览器实例（可同时挂多个浏览器，如 Chrome + Arc）。返回 {browsers:[{id,family,name,type}]}；把 id 作为 browserId 传给 ab_new_tab/ab_open_tabs/ab_claim_tab 即可指定目标浏览器。',
     inputSchema: {},
-  }, guard(async () => textResult({ browsers: api.browsers.list() })));
+  }, guard(async () => {
+    const snap = await reportableBrowsers();
+    return textResult({ browsers: snap ? snap.browsers.map(describeBrowser) : api.browsers.list() });
+  }));
 
   // ---- 2. ab_open_tabs ----
   server.registerTool('ab_open_tabs', {
     title: '列出用户打开的标签页',
     description: '列出浏览器中用户当前打开的标签页（只读，不认领）。不给 browserId = 默认浏览器（第一个连上的）。返回 {tabs:[...]}。',
     inputSchema: { browserId: z.string().optional().describe('目标浏览器 id（ab_list_browsers 的 id，如 Arc；缺省=默认浏览器）') },
-  }, guard(async ({ browserId }) => textResult({ tabs: await pickBrowser(browserId).user.openTabs() })));
+  }, guard(async ({ browserId }) => {
+    const browser = await pickBrowser(browserId);
+    return textResult({ tabs: await browser.user.openTabs() });
+  }));
 
   // ---- 3. ab_new_tab ----
   server.registerTool('ab_new_tab', {
@@ -259,7 +348,7 @@ export function buildMcpServer({ api, policy = null, connections = null, service
       const v = policyCheck({ kind: 'navigate', url });
       if (!v.allowed) return textResult({ blocked: true, reason: v.reason, code: v.code ?? 'POLICY_BLOCKED' });
     }
-    const browser = pickBrowser(browserId);
+    const browser = await pickBrowser(browserId);
     const tab = await browser.tabs.new(url !== undefined ? { url } : {});
     tabRegistry.set(tab.id, { browser, tab });
     const hint = api.webmcpHint(browser.browserId, tab.id);
@@ -380,6 +469,47 @@ export function buildMcpServer({ api, policy = null, connections = null, service
     return textResult({ tabId, ax });
   }));
 
+  // ---- 7b. ab_ax_action（扩展早已实现 tab_ax_action，2026-12-09 才开放成工具）----
+  server.registerTool('ab_ax_action', {
+    title: '无障碍动作',
+    description: '对网页无障碍树里的元素执行动作。elementIndex 取自 ab_ax_state 输出里每行开头的编号；页面变化后编号会失效（报 bad elementIndex 就重新 ab_ax_state）。action=click：点击该元素；focus：聚焦（可带 text：聚焦后输入文字）；scroll：滚动到该元素可见。返回 {ok:true,tabId}。',
+    inputSchema: {
+      tabId: z.number().int().describe('标签页 id（ab_new_tab/ab_claim_tab 返回）'),
+      action: z.enum(['click', 'focus', 'scroll']).describe('click=点击；focus=聚焦（可带 text）；scroll=滚动到可见'),
+      elementIndex: z.number().int().min(0).describe('元素编号（ab_ax_state 输出里每行开头的数字）'),
+      text: z.string().optional().describe('仅 action=focus：聚焦后输入的文字'),
+    },
+  }, guard(async ({ tabId, action, elementIndex, text }) => {
+    ensureWebmcpPush();
+    const { tab } = await resolveTab(tabId);
+    await tab.ax.action(action, text !== undefined ? { elementIndex, text } : { elementIndex });
+    return textResult({ ok: true, tabId });
+  }));
+
+  // ---- 7c. ab_upload_file（文件上传；策略门默认要求人工确认）----
+  server.registerTool('ab_upload_file', {
+    title: '上传文件',
+    description: '把本机文件放进网页的文件选择框（<input type=file>，即"上传"）。本机文件交给网页属于数据外发，默认策略需人工确认：首次返回 {needConfirmation,description,token}，ab_confirm 批准后带 confirmationToken 重试即完成。selector 定位文件选择框（如 {kind:"css", value:"input[type=file]"}）；filePaths 为本机文件的绝对路径（必须是真实存在的普通文件；多选框可给多个）。返回 {ok:true,tabId,files}。',
+    inputSchema: {
+      tabId: z.number().int().describe('标签页 id（ab_new_tab/ab_claim_tab 返回）'),
+      selector: zSelector.describe('文件选择框的定位器描述对象，如 {kind:"css", value:"input[type=file]"}'),
+      filePaths: z.array(z.string().min(1)).min(1).describe('本机文件的绝对路径（必须是真实存在的普通文件；多选框可给多个）'),
+      confirmationToken: z.string().optional().describe('ab_confirm 批准后的一次性令牌'),
+    },
+  }, guard(async ({ tabId, selector, filePaths, confirmationToken }) => {
+    ensureWebmcpPush();
+    const { tab } = await resolveTab(tabId);
+    try {
+      await new Locator(tab, selector).setInputFiles(filePaths, confirmationToken ? { confirmationToken } : {});
+    } catch (err) {
+      if (err && err.needsConfirmation) {
+        return textResult({ needConfirmation: true, description: err.description, token: err.token });
+      }
+      throw err; // 文件不存在等 → guard 统一转结构化错误
+    }
+    return textResult({ ok: true, tabId, files: filePaths });
+  }));
+
   // ---- 8. ab_claim_tab ----
   server.registerTool('ab_claim_tab', {
     title: '认领已有标签页',
@@ -391,7 +521,7 @@ export function buildMcpServer({ api, policy = null, connections = null, service
       browserId: z.string().optional().describe('目标浏览器 id（ab_list_browsers 的 id；缺省=默认浏览器）'),
     },
   }, guard(async ({ providerTabId, title, url, browserId }) => {
-    const browser = pickBrowser(browserId);
+    const browser = await pickBrowser(browserId);
     const tab = await browser.user.claimTab({
       providerTabId,
       ...(title !== undefined ? { title } : {}),
@@ -446,9 +576,7 @@ export function buildMcpServer({ api, policy = null, connections = null, service
     const v = policyCheck({ kind: 'download_open', downloadId }, confirmationToken ? { confirmationToken } : {});
     if (v.needConfirmation) return textResult({ needConfirmation: true, description: v.description, token: v.token });
     if (!v.allowed) return textResult({ blocked: true, reason: v.reason, code: v.code ?? 'POLICY_BLOCKED' });
-    const conns = liveConns(connections);
-    if (!conns.length) return textResult({ error: 'no browser connected' }, true);
-    await conns[0].cmd('download_open', { downloadId }); // 默认浏览器（第一个活连接）
+    await (await defaultConn()).cmd('download_open', { downloadId }); // 默认浏览器（第一个活连接）
     return textResult({ ok: true, downloadId });
   }));
 
@@ -506,7 +634,7 @@ export function buildMcpServer({ api, policy = null, connections = null, service
       browserId: z.string().optional().describe('目标浏览器 id（ab_list_browsers 的 id，如 Arc；缺省=默认浏览器）'),
     },
   }, guard(async ({ urls, maxChars, browserId }) => {
-    const browser = pickBrowser(browserId);
+    const browser = await pickBrowser(browserId);
     const pages = await browser.tabs.content(maxChars !== undefined ? { urls, maxChars } : { urls });
     return textResult({ pages });
   }));
@@ -563,18 +691,100 @@ export function buildMcpServer({ api, policy = null, connections = null, service
   registerCuaTools(server, { cua: cuaCtx });
 
   // ---- 12. browser_eval（REPL，本项目核心特色） ----
+  // code mode 的转换：文本能 JSON.parse 就给对象/数组（否则原文字）；有图片收集成 images；
+  // 工具报错（isError）则抛 Error，并把错误内容里的 code / needConfirmation / description / token
+  // 原样挂上去（脚本可以据此走"请求确认"流程）。guard 已在登记时包好，这里拿到的就是守卫后的结果。
+  function convertToolResult(res) {
+    const content = (res && Array.isArray(res.content)) ? res.content : [];
+    const texts = content.filter((c) => c && c.type === 'text').map((c) => String(c.text ?? ''));
+    const rawText = texts.length ? texts.join('\n') : null;
+    let value = null;
+    if (rawText !== null) {
+      try { value = JSON.parse(rawText); } catch { value = rawText; }
+    }
+    const images = content
+      .filter((c) => c && c.type === 'image')
+      .map((c) => ({ mimeType: c.mimeType, data: c.data }));
+    if (res && res.isError) {
+      const payload = (value && typeof value === 'object' && !Array.isArray(value)) ? value : {};
+      const msg = (typeof payload.error === 'string' && payload.error)
+        ? payload.error
+        : (typeof payload.message === 'string' && payload.message)
+          ? payload.message
+          : (rawText || 'tool error');
+      const e = new Error(String(msg));
+      for (const k of ['code', 'needConfirmation', 'description', 'token']) {
+        if (payload[k] !== undefined) e[k] = payload[k];
+      }
+      throw e;
+    }
+    if (images.length) return { text: value, images };
+    return value;
+  }
+
+  /** tools.call(name, args)：在 browser_eval 的脚本里调用任意 MCP 工具（与工具调用同一条 guard）。 */
+  async function callToolFromSandbox(name, args) {
+    if (typeof name !== 'string' || !toolIndex.has(name)) {
+      throw new Error(`tools.call: unknown tool "${name}"；可用工具见 tools.list()`);
+    }
+    if (name === 'browser_eval') {
+      throw new Error('tools.call: 不能在 browser_eval 里再调 browser_eval（直接把代码写在当前脚本里）');
+    }
+    const entry = toolIndex.get(name);
+    const input = (args === undefined || args === null) ? {} : args;
+    // 与正式调用一致：先按工具自己的参数规则校验，交给处理函数的是校验后的值（未知字段会被剥掉）
+    let validated = input;
+    if (entry.schema) {
+      const parsed = entry.schema.safeParse(input);
+      if (!parsed.success) {
+        const detail = parsed.error.issues
+          .map((i) => `${i.path.length ? i.path.join('.') : '参数'}: ${i.message}`)
+          .join('；');
+        throw new Error(`tools.call: 参数不符合工具 "${name}" 的要求：${detail}`);
+      }
+      validated = parsed.data;
+    }
+    const res = await entry.run(validated);
+    return convertToolResult(res);
+  }
+
+  const sandboxTools = {
+    /** 全部工具（不含 browser_eval）的名字与说明。 */
+    list: () => [...toolIndex.entries()]
+      .filter(([name]) => name !== 'browser_eval')
+      .map(([name, entry]) => ({ name, description: entry.description })),
+    call: callToolFromSandbox,
+  };
+
   server.registerTool('browser_eval', {
     title: '浏览器 REPL（node:vm 沙箱）',
-    description: '在服务端 node:vm 沙箱上下文中执行一段 JS（支持顶层 await），注入 `agent`（Agent API：agent.browsers.getDefault().tabs.new() 等）与 `nodeRepl.write(x)`（收集输出行）；不注入 require，console.* 一并收集。30s 超时；未捕获异常返回 {error,stack,output}；成功返回 {result,output}。注意：这是本地受信工具，非逃逸加固沙箱。',
+    description: '在服务端 node:vm 沙箱上下文中执行一段 JS（支持顶层 await），注入 `agent`（Agent API：agent.browsers.getDefault().tabs.new() 等）、`tools`（code mode：tools.list() 看全部工具名与说明；await tools.call(name, args) 直接调用任一工具，但不能调 browser_eval 自己）、`nodeRepl.write(x)`（收集输出行）与 `nodeRepl.emitImage({data, mimeType})`（把一张 base64 图片加进本次返回，图片类工具的结果可直接传给它）；不注入 require，console.* 一并收集。30s 超时（tools.call 共用这段时间）；未捕获异常返回 {error,stack,output}；成功返回 {result,output}（有 emitImage 时后面接图片内容项）。注意：这是本地受信工具，非逃逸加固沙箱。',
     inputSchema: { code: z.string().min(1).describe('要执行的 JS 代码（整段包进 async 函数）') },
   }, guard(async ({ code }) => {
+    // 前端模式：脚本里会按 id 取浏览器（agent.browsers.get('Arc')），先刷新本地名单
+    await reportableBrowsers();
     const output = [];
-    const nodeRepl = { write: (v) => { output.push(fmtValue(v)); } };
+    const emittedImages = []; // nodeRepl.emitImage 收集到的图片（最多 20 张）
+    const nodeRepl = {
+      write: (v) => { output.push(fmtValue(v)); },
+      emitImage: (img) => {
+        if (!img || typeof img !== 'object'
+          || typeof img.data !== 'string' || !img.data
+          || typeof img.mimeType !== 'string' || img.mimeType.indexOf('image/') !== 0) {
+          throw new Error('nodeRepl.emitImage: 需要 { data: <base64>, mimeType: "image/..." }');
+        }
+        if (emittedImages.length >= 20) {
+          throw new Error('nodeRepl.emitImage: 一次最多 20 张图');
+        }
+        emittedImages.push({ type: 'image', data: img.data, mimeType: img.mimeType });
+      },
+    };
     const collect = (...a) => { output.push(a.map(fmtValue).join(' ')); };
     const sandboxConsole = { log: collect, info: collect, warn: collect, error: collect, debug: collect };
     // 干净上下文：无 require/process/Buffer/globalThis.* Node 全局；只有下面注入的成员
     const sandbox = {
       agent: api,
+      tools: sandboxTools,
       nodeRepl,
       console: sandboxConsole,
       setTimeout,
@@ -591,7 +801,9 @@ export function buildMcpServer({ api, policy = null, connections = null, service
         if (timer.unref) timer.unref();
       });
       const result = await Promise.race([p, timeoutP]);
-      return textResult({ result: serializeResult(result), output: output.join('\n') });
+      const out = textResult({ result: serializeResult(result), output: output.join('\n') });
+      for (const img of emittedImages) out.content.push(img); // 文本部分与原来完全一样，后面接图片
+      return out;
     } catch (err) {
       return textResult({
         error: String((err && err.message) || err),

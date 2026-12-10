@@ -115,6 +115,32 @@ test('VS Code（servers 键）与 Windsurf 也能自动写入', () => {
   assert.equal(wind.mcpServers.agentdesk.command, NODE);
 });
 
+test('ZCode（嵌套 mcp.servers）也能自动写入，且保留原有内容', () => {
+  const home = makeHome({
+    '.zcode/cli/config.json': JSON.stringify({ mcp: { servers: { other: { command: 'z' } } }, plugins: { enabledPlugins: { x: true } } }),
+  });
+  assert.deepEqual(detectMcpClients(home).map((c) => c.label), ['ZCode']);
+  const r1 = applyMcpConfigs({ home, nodePath: NODE, entryPath: ENTRY });
+  assert.deepEqual(r1.map((x) => x.status), ['written']);
+  const zcode = JSON.parse(readFileSync(path.join(home, '.zcode/cli/config.json'), 'utf8'));
+  assert.equal(zcode.mcp.servers.agentdesk.type, 'stdio');
+  assert.equal(zcode.mcp.servers.agentdesk.command, NODE);
+  assert.deepEqual(zcode.mcp.servers.agentdesk.args, [ENTRY]);
+  assert.ok(zcode.mcp.servers.other, '原有 MCP 配置保留');
+  assert.deepEqual(zcode.plugins, { enabledPlugins: { x: true } });
+  // 幂等
+  const r2 = applyMcpConfigs({ home, nodePath: NODE, entryPath: ENTRY });
+  assert.deepEqual(r2.map((x) => x.status), ['exists']);
+});
+
+test('ZCode 配置缺 mcp 段时自动补全', () => {
+  const home = makeHome({ '.zcode/cli/config.json': '{"plugins":{}}' });
+  applyMcpConfigs({ home, nodePath: NODE, entryPath: ENTRY });
+  const zcode = JSON.parse(readFileSync(path.join(home, '.zcode/cli/config.json'), 'utf8'));
+  assert.equal(zcode.mcp.servers.agentdesk.command, NODE);
+  assert.deepEqual(zcode.plugins, {});
+});
+
 test('universalInstructions：给出 stdio 命令、JSON 片段和可转发给 AI 的一句话', () => {
   const lines = universalInstructions({ nodePath: NODE, entryPath: ENTRY });
   const text = lines.join('\n');

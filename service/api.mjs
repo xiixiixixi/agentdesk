@@ -8,15 +8,20 @@
 //        ax, playwright, capabilities, markDeliverable, markHandoff, dev}
 //
 // 约定：
-//   - 命令走 connection.cmd（命令目录见 shared/protocol.mjs COMMANDS）。
+//   - 命令一律经本层的唯一出口 send() 发出（命令目录见 shared/protocol.mjs COMMANDS）：
+//     出站前在同一个地方过策略门——36 个工具和 browser_eval 同源，谁调用都绕不过
+//     （见 test/policy-gate.test.mjs）。
 //   - page 事件（onPageEvent）更新 tab 缓存 url/title；event==='removed' 判 tab 失效。
 //   - onWebmcpTools 通知进全局收件箱；user.getTabContext 有申报工具时附 webmcpHint，
 //     并导出 api.webmcpHint(browserId, tabId) 供 MCP 面（ab_new_tab/ab_navigate）引用。
 //   - tab 关闭（本地 close 或 removed 事件）后所有方法抛错（code=ERR.TAB_NOT_FOUND）。
+//   - "没有浏览器"一律 code=ERR.NO_BROWSER（noBrowserError），不说成标签页不存在。
 //   - ERR.LEASE_CONFLICT 转成清晰 Error，.code 保留。
 //   - CDP：服务端持 CDP_ALLOWLIST 副本先拒（默认拒绝），再过 policy.confirmCdp 确认门。
 
 import { randomUUID } from 'node:crypto';
+import { statSync } from 'node:fs';
+import { isAbsolute } from 'node:path';
 import { z } from 'zod';
 import { ERR, CDP_ALLOWLIST } from '../shared/protocol.mjs';
 import { createPlaywright } from './locator.mjs';
@@ -38,6 +43,11 @@ const zClaim = z.object({
   url: z.string().optional(),
 }).strict();
 const zScreenshot = z.object({ format: z.string().optional(), quality: z.number().optional() }).strict();
+const zAxACTION = z.object({
+  action: z.enum(['click', 'focus', 'scroll']),
+  elementIndex: z.number().int().min(0),
+  text: z.string().optional(),
+}).strict();
 
 /** 策略判决 → JS Error（needConfirmation 时附带 token/description 供 approve 后重试）。 */
 function policyError(verdict) {
@@ -55,7 +65,44 @@ function policyError(verdict) {
   return e;
 }
 
-/** 线缆错误 → 清晰 JS Error（LEASE_CONFLICT/TAB_NOT_FOUND），.code 保留。 */
+/** "没有浏览器"的错误：code 固定 NO_BROWSER（mcp 面与 api 层共用；排查提示由工具层补）。 */
+export function noBrowserError() {
+  const e = new Error('no browser connected');
+  e.code = ERR.NO_BROWSER;
+  return e;
+}
+
+/**
+ * 上传前的本机文件校验：必须是绝对路径、真实存在的普通文件（目录不行）。
+ * 在服务端先查清楚、指名道姓地报错，不让网页端去猜；返回原路径数组。
+ */
+function validateUploadFiles(files) {
+  if (!Array.isArray(files) || files.length === 0) {
+    throw new TypeError('setInputFiles requires a non-empty array of absolute file paths');
+  }
+  return files.map((f) => {
+    if (typeof f !== 'string' || !f) throw new TypeError('file path must be a non-empty string');
+    const bad = (message) => Object.assign(new Error(`${message}: ${f}`), { code: ERR.INVALID_PARAMS });
+    if (!isAbsolute(f)) throw bad('file path must be absolute');
+    let st;
+    try { st = statSync(f); } catch { throw bad('file not found'); }
+    if (!st.isFile()) throw bad('not a regular file');
+    return f;
+  });
+}
+
+/** 线缆错误是不是"没有浏览器"：新后台回 NO_BROWSER；旧后台借用 -32002 但消息固定以 no browser connected 开头。 */
+function isNoBrowserError(err) {
+  return err.code === ERR.NO_BROWSER
+    || (err.code === ERR.TAB_NOT_FOUND && /^no browser connected/.test(String(err.message)));
+}
+
+/**
+ * 线缆错误 → 清晰 JS Error（LEASE_CONFLICT / TAB_NOT_FOUND / NO_BROWSER），.code 保留。
+ * "没有浏览器"一律规范成 NO_BROWSER，且不加标签页前缀：升级过渡期新前端会连到还在跑的
+ * 旧后台（它仍回 -32002 + "no browser connected"），照旧逻辑会被说成"tab 7: …" +
+ * TAB_NOT_FOUND，看起来像标签页不存在（v1.1.3 及之前的前端就是这样误导排查的）。
+ */
 function mapRpcError(err, prefix = '') {
   if (err && err.code === ERR.LEASE_CONFLICT) {
     const e = new Error(`${prefix}tab is owned by another browser session (lease conflict)`);
@@ -63,6 +110,7 @@ function mapRpcError(err, prefix = '') {
     e.data = err.data;
     return e;
   }
+  if (err && isNoBrowserError(err)) return noBrowserError();
   if (err && err.code === ERR.TAB_NOT_FOUND && prefix) {
     const e = new Error(`${prefix}${err.message}`);
     e.code = ERR.TAB_NOT_FOUND;
@@ -70,6 +118,17 @@ function mapRpcError(err, prefix = '') {
     return e;
   }
   return err;
+}
+
+/** 连接 → 浏览器描述（ab_list_browsers / ab_status 里每个条目的形状）。 */
+export function describeBrowser(c) {
+  return {
+    id: c.instanceId,
+    family: c.family,
+    name: c.profileName || `${c.family}${c.browserVersion ? ` ${c.browserVersion}` : ''}`,
+    ...(c.profileName ? { profileName: c.profileName } : {}),
+    type: 'extension',
+  };
 }
 
 export function createAgentApi(getConnections, { policy = null } = {}) {
@@ -130,13 +189,7 @@ export function createAgentApi(getConnections, { policy = null } = {}) {
 
   const browsers = {
     list() {
-      return liveConns().map((c) => ({
-        id: c.instanceId,
-        family: c.family,
-        name: c.profileName || `${c.family}${c.browserVersion ? ` ${c.browserVersion}` : ''}`,
-        ...(c.profileName ? { profileName: c.profileName } : {}),
-        type: 'extension',
-      }));
+      return liveConns().map(describeBrowser);
     },
     get(id) {
       const conn = liveConns().find((c) => c.instanceId === id);
@@ -145,7 +198,7 @@ export function createAgentApi(getConnections, { policy = null } = {}) {
     },
     getDefault() {
       const cs = liveConns();
-      if (!cs.length) throw new Error('no browser connected');
+      if (!cs.length) throw noBrowserError();
       return wrapBrowser(cs[0]);
     },
   };
@@ -184,14 +237,57 @@ export function createAgentApi(getConnections, { policy = null } = {}) {
       state.sessionId = randomUUID();
       state.turnId = randomUUID();
       try {
-        await conn.cmd('session_setup', { sessionId: state.sessionId, turnId: state.turnId });
+        await send('session_setup', { sessionId: state.sessionId, turnId: state.turnId });
       } catch (err) { throw mapRpcError(err); }
     }
 
-    function checkPolicy(input, opts) {
+    /**
+     * 策略门：命令出站前的唯一检查点（2026-12-09 起）。检查原先散落在各个方法里，
+     * tabs.new({ url })、通用命令通道 _cmd、底层调试命令 Page.navigate 都能绕过
+     * （10 个入口里 7 个能绕，见 test/policy-gate.test.mjs）；现在只设在这里，谁调用都绕不过。
+     * 判决不通过就抛错：网址黑名单 → code=POLICY_BLOCKED；需确认 → needsConfirmation + token，
+     * 带 confirmationToken 重试才放行。
+     * 已知边界：tab.eval 在网页里执行脚本，脚本自己改地址不受黑名单约束（没有"要去的网址"可查）。
+     */
+    function gate(method, params, opts = {}) {
       if (!policy) return;
-      const v = policy.check(input, opts);
-      if (!v.allowed) throw policyError(v);
+      const p = (params && typeof params === 'object') ? params : {};
+      const check = (input) => {
+        const v = policy.check(input, opts);
+        if (!v.allowed) throw policyError(v);
+      };
+      const url = typeof p.url === 'string' ? p.url : undefined;
+      if (method === 'tab_create') check({ kind: 'tab_create', sessionTabs: state.tabCount });
+      // 带"要去的网址"的命令一律过黑名单：显式跳转、新建标签页带网址、底层调试命令里的跳转
+      if ((method === 'navigate_tab_url' || method === 'tab_create') && url !== undefined) check({ kind: 'navigate', url });
+      if (method === 'tab_cdp_call') {
+        if (p.method === 'Page.navigate' && p.params && typeof p.params.url === 'string') {
+          check({ kind: 'navigate', url: p.params.url });
+        }
+        check({ kind: 'cdp', method: p.method });
+      }
+      if (method === 'webmcp_invoke_tool') {
+        // 页面自声明工具：清单没读到时保守按"非只读"处理（要确认）
+        const meta = state.webmcpCache.get(p.tabId)?.get(p.name);
+        check({
+          kind: 'webmcp_invoke', name: p.name,
+          description: (meta && meta.description) || '',
+          readOnly: !!(meta && meta.readOnly),
+        });
+      }
+      if (method === 'download_open') check({ kind: 'download_open', downloadId: p.downloadId });
+      if (method === 'tab_set_files') check({ kind: 'file_upload', files: p.files });
+    }
+
+    /**
+     * 唯一出站口（哨兵测试守着：本文件里直接调用连接的 cmd，即 conn.cmd，只许出现这一次）。
+     * 先过策略门再发；tab_create 成功后计数——数量上限对每条路径都生效。
+     */
+    async function send(method, params = {}, opts = {}) {
+      gate(method, params, opts);
+      const r = await conn.cmd(method, params);
+      if (method === 'tab_create') state.tabCount += 1;
+      return r;
     }
 
     // ---- tab 句柄 ----
@@ -205,9 +301,9 @@ export function createAgentApi(getConnections, { policy = null } = {}) {
           throw e;
         }
       };
-      const call = async (method, params) => {
+      const call = async (method, params, opts) => {
         alive();
-        try { return await conn.cmd(method, params); }
+        try { return await send(method, params, opts); } // 策略门在出口统一把关
         catch (err) { throw mapRpcError(err, `tab ${tabId}: `); }
       };
       async function info() {
@@ -225,8 +321,7 @@ export function createAgentApi(getConnections, { policy = null } = {}) {
 
         async goto(url) {
           z.string().min(1).parse(url);
-          checkPolicy({ kind: 'navigate', url }); // 策略先于一切（chrome:// 等被拦）
-          await call('navigate_tab_url', { tabId, url });
+          await call('navigate_tab_url', { tabId, url }); // 策略门在出口查黑名单（chrome:// 等被拦）
           const c = state.pageCache.get(tabId) ?? {};
           c.url = url;
           delete c.removed;
@@ -237,7 +332,7 @@ export function createAgentApi(getConnections, { policy = null } = {}) {
         reload: () => call('navigate_tab_reload', { tabId }),
         async close() {
           alive();
-          try { await conn.cmd('tab_close', { tabId }); }
+          try { await send('tab_close', { tabId }); }
           finally { closed = true; }
         },
         async url() { alive(); return cache().url !== undefined ? cache().url : (await info()).url; },
@@ -256,6 +351,17 @@ export function createAgentApi(getConnections, { policy = null } = {}) {
         ax: {
           get: async () => (await call('tab_ax_get_state', { tabId })).ax,
           write: null, // 占位，下面赋值（write = 同 get）
+          /**
+           * 对无障碍树里的元素执行动作。elementIndex 来自最近一次 ax.get() / ab_ax_state 的输出
+           * （扩展按那一刻的 DOM 节点反查；页面变了编号可能失效或指到别的元素——报错就重新取树）。
+           * action：'click' 点击｜'focus' 聚焦（可带 text：聚焦后输入）｜'scroll' 滚动到可见。
+           */
+          async action(action, { elementIndex, text } = {}) {
+            const a = zAxACTION.parse({ action, elementIndex, text });
+            return call('tab_ax_action', a.text !== undefined
+              ? { tabId, action: a.action, elementIndex: a.elementIndex, text: a.text }
+              : { tabId, action: a.action, elementIndex: a.elementIndex });
+          },
         },
         playwright: createPlaywright(null), // 占位，下面回填 tab 引用
         capabilities: {
@@ -272,8 +378,8 @@ export function createAgentApi(getConnections, { policy = null } = {}) {
                     e.code = ERR.CDP_DENIED;
                     throw e;
                   }
-                  checkPolicy({ kind: 'cdp', method }, { confirmationToken: opts.confirmationToken });
-                  const r = await call('tab_cdp_call', { tabId, method, params });
+                  // 确认门在出口统一把关：首次抛 needsConfirmation（带 token），批准后带 opts.confirmationToken 重试放行
+                  const r = await call('tab_cdp_call', { tabId, method, params }, { confirmationToken: opts.confirmationToken });
                   return r.result;
                 },
                 async readEvents({ afterSequence, limit } = {}) {
@@ -345,15 +451,9 @@ export function createAgentApi(getConnections, { policy = null } = {}) {
               async invoke(name, args = {}, opts = {}) {
                 z.string().min(1).parse(name);
                 if (typeof args !== 'object' || args === null || Array.isArray(args)) throw new TypeError('args must be an object');
-                let meta = state.webmcpCache.get(tabId)?.get(name);
-                if (!meta) { await this.list(); meta = state.webmcpCache.get(tabId)?.get(name); } // 缓存缺失（list 未调过）→ 先刷新
-                const readOnly = !!(meta && meta.readOnly);
-                checkPolicy({
-                  kind: 'webmcp_invoke', name,
-                  description: (meta && meta.description) || '',
-                  readOnly,
-                }, { confirmationToken: opts.confirmationToken });
-                const r = await call('webmcp_invoke_tool', { tabId, name, ...(Object.keys(args).length ? { args } : {}) });
+                if (!state.webmcpCache.get(tabId)?.has(name)) await this.list(); // 缓存缺失（list 未调过）→ 先刷新
+                // 确认门在出口统一把关（按缓存里的 readOnly 标注判定；首次抛 needsConfirmation，带 token 重试放行）
+                const r = await call('webmcp_invoke_tool', { tabId, name, ...(Object.keys(args).length ? { args } : {}) }, { confirmationToken: opts.confirmationToken });
                 return r.result;
               },
             };
@@ -363,7 +463,9 @@ export function createAgentApi(getConnections, { policy = null } = {}) {
         markHandoff: () => call('tab_mark', { tabId, status: 'handoff' }),
         dev: { logs: async () => (await call('tab_dev_logs', { tabId })).logs ?? [] },
         _locator: async (method, selector, extra) => call(method, { tabId, selector, ...extra }),
-        _cmd: (method, params) => call(method, params), // 通用命令通道（login_detect 等直发命令）
+        /** 上传本机文件（Locator.setInputFiles 与 ab_upload_file 共用）：先验证文件，再经统一出口过策略门。 */
+        _setFiles: (selector, files, opts) => call('tab_set_files', { tabId, selector, files: validateUploadFiles(files) }, opts),
+        _cmd: (method, params) => call(method, params), // 通用命令通道（login_detect 等直发命令；要确认的命令在这里拿不到放行）
       };
       tab.ax.write = tab.ax.get; // write = 同 get（子集约定）
       tab.playwright = createPlaywright(tab);
@@ -388,14 +490,13 @@ export function createAgentApi(getConnections, { policy = null } = {}) {
       tabs: {
         async new(opts = {}) {
           const p = zNewTab.parse(opts);
-          checkPolicy({ kind: 'tab_create', sessionTabs: state.tabCount });
-          await ensureSession();
           const params = {};
           for (const k of ['url', 'background', 'windowId']) if (p[k] !== undefined) params[k] = p[k];
+          gate('tab_create', params); // 策略先于一切（数量上限 + 网址黑名单）：被拦时连会话都不建
+          await ensureSession();
           let r;
-          try { r = await conn.cmd('tab_create', params); }
+          try { r = await send('tab_create', params); }
           catch (err) { throw mapRpcError(err, 'tabs.new: '); }
-          state.tabCount += 1;
           return makeTab(r.tabId, { url: r.url });
         },
         get(id) {
@@ -407,14 +508,14 @@ export function createAgentApi(getConnections, { policy = null } = {}) {
         async list() {
           await ensureSession();
           let r;
-          try { r = await conn.cmd('tab_list_agent_tabs', { sessionId: state.sessionId }); }
+          try { r = await send('tab_list_agent_tabs', { sessionId: state.sessionId }); }
           catch (err) { throw mapRpcError(err, 'tabs.list: '); }
           const rows = Array.isArray(r) ? r : (r.tabs ?? []);
           return rows.map((row) => (row && row.tabId !== undefined ? makeTab(row.tabId, row) : row));
         },
         async selected() {
           let r;
-          try { r = await conn.cmd('browser_open_tabs', {}); }
+          try { r = await send('browser_open_tabs', {}); }
           catch (err) { throw mapRpcError(err, 'tabs.selected: '); }
           const rows = Array.isArray(r) ? r : (r.tabs ?? []);
           const sel = rows.find((row) => row && (row.selected === true || row.active === true) && row.tabId !== undefined);
@@ -460,7 +561,7 @@ export function createAgentApi(getConnections, { policy = null } = {}) {
       },
       user: {
         async openTabs() {
-          const r = await conn.cmd('browser_open_tabs', {});
+          const r = await send('browser_open_tabs', {});
           return Array.isArray(r) ? r : (r.tabs ?? []);
         },
         async claimTab(tabInfo = {}) {
@@ -472,7 +573,7 @@ export function createAgentApi(getConnections, { policy = null } = {}) {
           if (p.title !== undefined) params.title = p.title;
           if (p.url !== undefined) params.url = p.url;
           let r;
-          try { r = await conn.cmd('tab_claim', params); }
+          try { r = await send('tab_claim', params); }
           catch (err) { throw mapRpcError(err, 'claimTab: '); }
           state.tabCount += 1;
           return makeTab(r.tabId, { url: p.url, title: p.title });
@@ -484,7 +585,7 @@ export function createAgentApi(getConnections, { policy = null } = {}) {
           if (!Number.isInteger(tabId)) throw new TypeError('getTabContext requires tabId number');
           watchWebmcp(conn);
           let r;
-          try { r = await conn.cmd('tab_info', { tabId }); }
+          try { r = await send('tab_info', { tabId }); }
           catch (err) { throw mapRpcError(err, 'getTabContext: '); }
           const hint = webmcpHint(conn.instanceId, tabId);
           return hint ? { ...r, webmcpHint: hint } : r;
@@ -492,13 +593,13 @@ export function createAgentApi(getConnections, { policy = null } = {}) {
       },
       async history({ limit } = {}) {
         const params = limit !== undefined ? { limit } : {};
-        try { return await conn.cmd('browser_history', params); }
+        try { return await send('browser_history', params); }
         catch (err) { throw mapRpcError(err, 'history: '); }
       },
       async nameSession(name) {
         z.string().min(1).parse(name);
         await ensureSession();
-        try { return await conn.cmd('name_session', { sessionId: state.sessionId, name }); }
+        try { return await send('name_session', { sessionId: state.sessionId, name }); }
         catch (err) { throw mapRpcError(err, 'nameSession: '); }
       },
       capabilities: {

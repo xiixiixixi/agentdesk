@@ -48,6 +48,8 @@ const ERR = {
   NOT_ATTACHED: -32005,
   NAVIGATION_BLOCKED: -32006,
   POLICY_BLOCKED: -32007,
+  NO_BROWSER: -32008, // service 侧用（前端模式没有浏览器时）；扩展不产生，仅为与 shared 保持一致
+  BROWSER_NOT_FOUND: -32009, // service 侧用（指定的浏览器不在线）；扩展不产生，仅为与 shared 保持一致
   WEBMCP_UNSUPPORTED: -32011,
 };
 
@@ -460,15 +462,24 @@ async function applyViewport(tabId) {
 }
 
 // =====================================================================
-// 定位器运行时（注入页面的脚本，字符串常量）
-// 提供 window.__abQuery(selectorDesc) -> Element[] 与 window.__abAct(el, action, value)
+// 定位器运行时（注入页面的脚本）
+//
+// 为什么写成一个顶层函数（任务 A）："等元素可操作"要在两个地方跑——
+//   ① 顶层网页仍走 Runtime.evaluate（下面的 LOCATOR_RUNTIME 字符串）；
+//   ② 嵌套网页（iframe）必须走 chrome.scripting.executeScript({ func })，它要的是函数本身。
+// 所以函数是唯一真身，字符串只是 toString() 生成的注入形式（两边永远同一份代码）。
+// 约束：函数体自包含，不能引用任何外部变量（要被原样注入网页执行）。
+// 提供 window.__abQuery(selectorDesc) -> Element[]（含 nth/first/and 收窄）、
+//       window.__abAct(el, action, value)、window.__abRun(sel, action, value) -> {ok, value}、
+//       window.__abWait(sel, action, value, timeoutMs) -> Promise<{ok, value}>（等元素可操作）
 // 匹配语义参照 Playwright：text 大小写不敏感包含（exact 则 trim 后全等）；role 支持隐式角色映射
+// 改这段脚本时：递增 AB_VERSION（让已注入旧版的页面拿到新版），并同步 test/locator-runtime.test.mjs
 // =====================================================================
 
-const LOCATOR_RUNTIME = `
-(function () {
-  if (window.__abReady) { return; }
-  window.__abReady = true;
+function abLocatorRuntime() {
+  var AB_VERSION = 3; // 改动本脚本的行为时递增：已注入旧版的页面靠它让新版覆盖上去（用户不用刷新网页）
+  if (window.__abReady >= AB_VERSION) { return; }
+  window.__abReady = AB_VERSION;
   var IMPLICIT = {
     nav: 'navigation', main: 'main', aside: 'complementary', header: 'banner',
     footer: 'contentinfo', form: 'form', ul: 'list', ol: 'list', li: 'listitem',
@@ -479,7 +490,7 @@ const LOCATOR_RUNTIME = `
   var INPUT_BUTTON = { button: 1, submit: 1, reset: 1, image: 1 };
   function roleOf(el) {
     var r = el.getAttribute('role');
-    if (r) { return String(r).trim().split(/\\s+/)[0].toLowerCase(); }
+    if (r) { return String(r).trim().split(/\s+/)[0].toLowerCase(); }
     var tag = el.tagName ? el.tagName.toLowerCase() : '';
     if (tag === 'input') {
       var ty = (el.getAttribute('type') || 'text').toLowerCase();
@@ -538,11 +549,26 @@ const LOCATOR_RUNTIME = `
     return exact ? a === w : a.indexOf(w) !== -1;
   }
   var SKIP = { script: 1, style: 1, noscript: 1, template: 1 };
-  window.__abQuery = function (sel) {
+  // nth / first 收窄（对应服务端 Locator 的 nth()/first()）：first → 第 1 个；nth → 第 nth+1 个（越界为空）
+  function pick(els, sel) {
+    if (sel.first === true) { return els.slice(0, 1); }
+    var n = sel.nth;
+    if (typeof n === 'number' && n >= 0 && n % 1 === 0) { return els.slice(n, n + 1); }
+    return els;
+  }
+  function queryAll(sel) {
     var out = [];
     try {
       if (!sel || typeof sel !== 'object') { return out; }
       var kind = sel.kind, v = sel.value, exact = !!sel.exact;
+      if (kind === 'and') {
+        // 交集（对应服务端 Locator.and()）：两边各自经 __abQuery 求值（各自的 nth/first 先生效），
+        // 按左边的顺序保留同时在右边的元素
+        var parts = Array.isArray(v) ? v : [];
+        if (parts.length !== 2) { return out; }
+        var right = window.__abQuery(parts[1]);
+        return window.__abQuery(parts[0]).filter(function (el) { return right.indexOf(el) !== -1; });
+      }
       if (kind === 'css') {
         return Array.prototype.slice.call(document.querySelectorAll(String(v == null ? '' : v)));
       }
@@ -575,7 +601,9 @@ const LOCATOR_RUNTIME = `
       }
     } catch (e) { return out; }
     return out;
-  };
+  }
+  // 对外入口：查询 + 收窄。命令层的表达式（locatorCountExpr / locatorRunExpr / 元素截图）都调它。
+  window.__abQuery = function (sel) { return pick(queryAll(sel), sel); };
   function fire(el, type, Ctor, opts) {
     var ev;
     try {
@@ -636,6 +664,10 @@ const LOCATOR_RUNTIME = `
         setValue(el, value);
         fire(el, 'change', Event);
         return { selected: value == null ? '' : String(value) };
+      case 'textContent': // 元素的全部文字（含隐藏部分），对应服务端 Locator.textContent()
+        return el.textContent == null ? null : String(el.textContent);
+      case 'innerText': // 渲染后的文字，对应服务端 Locator.innerText()
+        return el.innerText == null ? null : String(el.innerText);
       default:
       case 'read':
         return {
@@ -645,8 +677,240 @@ const LOCATOR_RUNTIME = `
         };
     }
   };
-})();
-`;
+  // 命令层 locator_action 的全部逻辑：按描述找元素 → 对第一个执行动作；返回 {ok, value}，永不抛出
+  window.__abRun = function (sel, action, value) {
+    try {
+      var els = window.__abQuery(sel);
+      if (!els.length) { return { ok: false, value: { __error: 'no matching element' } }; }
+      if (action === 'allTextContents') { // 所有匹配元素的文字（数组），对应服务端 Locator.allTextContents()
+        return { ok: true, value: els.map(function (el) { return el.textContent == null ? '' : String(el.textContent); }) };
+      }
+      var r = window.__abAct(els[0], action, value);
+      return { ok: true, value: r === undefined ? null : r };
+    } catch (e) {
+      return { ok: false, value: { __error: String((e && e.message) || e) } };
+    }
+  };
+
+  // ---- 等元素可操作（任务 A）----
+  // 与 __abRun 的分工：__abRun 找到元素立刻执行（同步）；__abWait 每 100ms 复查一次，
+  // 满足"这个动作需要的就绪条件"才执行，到点仍未满足则超时。原因短词（missing / detached /
+  // hidden / unstable / disabled / not editable / readonly / obscured）会原样出现在给模型的报错里。
+  var NON_TEXT_INPUT = {
+    button: 1, submit: 1, reset: 1, checkbox: 1, radio: 1,
+    file: 1, range: 1, color: 1, hidden: 1, image: 1
+  };
+  // 每种动作要求哪些条件（不在表里的动作——press / 读文字等——只要求元素存在）
+  var WAIT_CHECKS = {
+    click: { visible: 1, stable: 1, enabled: 1, hit: 1 },
+    hover: { visible: 1, stable: 1, hit: 1 },
+    fill: { visible: 1, enabled: 1, editable: 1 }
+  };
+  var WAIT_STATES = { attached: 1, visible: 1, hidden: 1, detached: 1 };
+  function rectOf(el) {
+    var r = el.getBoundingClientRect();
+    return { left: r.left, top: r.top, width: r.width, height: r.height };
+  }
+  function abVisible(el, rect) {
+    var cs = null;
+    try { cs = window.getComputedStyle(el); } catch (e) { }
+    if (cs && (cs.visibility === 'hidden' || cs.display === 'none')) { return false; }
+    var r = rect || rectOf(el);
+    if (r.width > 0 || r.height > 0) { return true; }
+    return !!(el.getClientRects && el.getClientRects().length);
+  }
+  function abDisabled(el) {
+    if (el.disabled) { return true; }
+    return !!(el.getAttribute && el.getAttribute('aria-disabled') === 'true');
+  }
+  // 返回 null = 可编辑；否则返回原因短词
+  function abEditReason(el) {
+    var tag = el.tagName ? String(el.tagName).toUpperCase() : '';
+    var ok = false;
+    if (tag === 'TEXTAREA') { ok = true; }
+    else if (tag === 'INPUT') {
+      var ty = el.getAttribute ? el.getAttribute('type') : null;
+      ty = String(ty == null ? 'text' : ty).toLowerCase();
+      ok = !NON_TEXT_INPUT[ty];
+    }
+    if (!ok && el.isContentEditable === true) { ok = true; }
+    if (!ok) { return 'not editable'; }
+    if (el.readOnly === true || (el.hasAttribute && el.hasAttribute('readonly'))) { return 'readonly'; }
+    return null;
+  }
+  // 中心点被别的元素盖住 → obscured。elementFromPoint 给 null（那里什么都没有 / 测不到）
+  // 不算盖住：这里只防"有东西压在上面"；真正的点击走元素自己的事件派发，不按坐标点。
+  function abObscured(el, rect) {
+    if (!document.elementFromPoint) { return false; }
+    var x = rect.left + rect.width / 2;
+    var y = rect.top + rect.height / 2;
+    var hit = null;
+    try { hit = document.elementFromPoint(x, y); } catch (e) { return false; }
+    if (!hit) { return false; }
+    if (hit === el) { return false; }
+    return !(el.contains && el.contains(hit));
+  }
+  // waitFor 达成返回 null；否则返回原因短词
+  function waitForReason(el, present, state) {
+    if (state === 'attached') { return present ? null : 'missing'; }
+    if (state === 'detached') { return present ? 'attached' : null; }
+    var vis = present ? abVisible(el) : false;
+    if (state === 'visible') { return vis ? null : (present ? 'hidden' : 'missing'); }
+    return vis ? 'visible' : null; // hidden
+  }
+  // 等元素就绪后执行动作。返回 Promise<{ok, value}>，形状与 __abRun 相同；永不抛出。
+  window.__abWait = function (sel, action, value, timeoutMs) {
+    var total = (typeof timeoutMs === 'number' && timeoutMs > 0) ? timeoutMs : 0;
+    if (action === 'waitFor' && !WAIT_STATES[String(value)]) {
+      return Promise.resolve({ ok: false, value: { __error: 'waitFor: unknown state "' + value + '"' } });
+    }
+    return new Promise(function (resolve) {
+      var deadline = Date.now() + total;
+      var prev = null; // 上一轮的位置：位置稳定性要两轮一致（第一次没有可比 → unstable）
+      function done(ok, v) { resolve({ ok: ok, value: v }); }
+      function fail(reason) {
+        done(false, { __error: 'timeout waiting for element (' + total + 'ms): ' + reason, __state: reason });
+      }
+      function step() {
+        var els;
+        try { els = window.__abQuery(sel); } catch (e) { els = []; }
+        var el = (els && els.length) ? els[0] : null;
+        var present = !!el && el.isConnected !== false;
+        var reason = null;
+        var rect = null;
+        if (action === 'allTextContents') {
+          // 与 __abRun 同形状：所有匹配元素的文字；只要求"有元素"，不要求可见
+          if (!present) { reason = el ? 'detached' : 'missing'; }
+          else {
+            try { return done(true, els.map(function (e2) { return e2.textContent == null ? '' : String(e2.textContent); })); }
+            catch (e) { return done(false, { __error: String((e && e.message) || e) }); }
+          }
+        } else if (action === 'waitFor') {
+          reason = waitForReason(el, present, value);
+          if (!reason) { return done(true, { state: value }); }
+        } else if (el && !present) {
+          reason = 'detached';
+        } else {
+          var need = WAIT_CHECKS[action] || null;
+          if (need && present) {
+            rect = rectOf(el);
+            if (need.visible && !abVisible(el, rect)) { reason = 'hidden'; }
+            if (!reason && need.stable) {
+              // 后台标签页（看不见）里网页的定时器最慢 1 秒才醒一次，等第二轮位置量测会白等约 1 秒；
+              // 而看不见的页面里动画是停的、位置不会动 → 直接当稳定（只记下这次矩形，不设原因）。
+              // 看得见时行为不变：两轮矩形一致才算稳定；第一轮没有可比 → unstable。
+              if (document.visibilityState !== 'hidden'
+                && (!prev || rect.left !== prev.left || rect.top !== prev.top || rect.width !== prev.width || rect.height !== prev.height)) {
+                reason = 'unstable';
+              }
+              prev = rect;
+            }
+            if (!reason && need.enabled && abDisabled(el)) { reason = 'disabled'; }
+            if (!reason && need.editable) { reason = abEditReason(el); }
+            if (!reason && need.hit && abObscured(el, rect)) { reason = 'obscured'; }
+          } else if (!present) {
+            reason = 'missing';
+          }
+        }
+        if (!reason) {
+          try {
+            var rv = window.__abAct(el, action, value);
+            return done(true, rv === undefined ? null : rv);
+          } catch (e) {
+            return done(false, { __error: String((e && e.message) || e) });
+          }
+        }
+        if (Date.now() >= deadline) { return fail(reason); }
+        setTimeout(step, 100);
+      }
+      step();
+    });
+  };
+}
+
+const LOCATOR_RUNTIME = '(' + abLocatorRuntime.toString() + ')();';
+
+// ---- 注入网页的自包含函数（chrome.scripting.executeScript 的 func 要函数本身，必须自包含）----
+//
+// 为什么是"问路握手"：网页编号有两套——调试命令（DOM.getFrameOwner 等）用一长串字母数字，
+// 扩展 chrome.scripting 用数字（0、3、4…），两套对不上（真机实测：拿数字去调 DOM.getFrameOwner
+// 直接报 "Failed to deserialize params.frameId - string value expected"）。所以改成让网页自己报：
+//   每个网页装一个应答器（记住自己的数字编号）→ 在上一层网页里向嵌入框的窗口问一句 →
+//   只认"回答者就是这个元素的窗口"的回答 → 再让声称的编号回一句话核对（防网页谎报）。
+
+/** 装在每个网页里的应答器：记住自己的数字编号；收到"问路"就把编号告诉提问的一方。 */
+function abFrameProbeResponder(frameId) {
+  window.__abFrameProbeId = frameId;
+  if (window.__abFrameProbeOn) { return; }
+  window.__abFrameProbeOn = true;
+  window.addEventListener('message', function (e) {
+    var d = e && e.data;
+    // 只回答"问路"（没有 id 的消息），不回答"回答"（带 id 的消息）：
+    // 上一层网页也装着应答器，若连回答也回，两边会互相不停回话（真机上是无限消息循环）。
+    if (!d || typeof d !== 'object' || typeof d.__abFrameProbe !== 'string' || typeof d.id === 'number' || !e.source) { return; }
+    try { e.source.postMessage({ __abFrameProbe: d.__abFrameProbe, id: window.__abFrameProbeId }, '*'); } catch (err) { /* 对方拒收就算了 */ }
+  });
+}
+
+/**
+ * "问路"：在上一层网页里按描述找到嵌入框元素，向它里面的网页问编号。
+ * 只认 source 就是这个元素的窗口、且口令对得上的回答（别的网页冒充不了）。
+ */
+async function abAskFrame(sel, nonce, waitMs) {
+  var els = window.__abQuery(sel);
+  var el = els.length ? els[0] : null;
+  if (!el) { return { missing: true }; }
+  var tag = el.tagName || '';
+  if (tag !== 'IFRAME' && tag !== 'FRAME') { return { notFrame: true, tag: tag }; }
+  var win = el.contentWindow;
+  if (!win) { return { noReply: true }; }
+  return new Promise(function (resolve) {
+    var timer = setTimeout(function () { window.removeEventListener('message', onMsg); resolve({ noReply: true }); }, waitMs);
+    function onMsg(e) {
+      var d = e && e.data;
+      if (e.source === win && d && typeof d === 'object' && d.__abFrameProbe === nonce) {
+        clearTimeout(timer); window.removeEventListener('message', onMsg); resolve({ id: d.id });
+      }
+    }
+    window.addEventListener('message', onMsg);
+    try { win.postMessage({ __abFrameProbe: nonce }, '*'); } catch (err) { clearTimeout(timer); window.removeEventListener('message', onMsg); resolve({ noReply: true }); }
+  });
+}
+
+/** 核验用：让"声称的编号"对应的网页经它的上一层回一句话（口令只发给它，别的网页猜不到）。 */
+function abFrameProbeReply(nonce) { window.parent.postMessage({ __abFrameProbe: nonce }, '*'); }
+
+/** 核验用：在上一层网页里等这个嵌入框元素的窗口带着口令回话 → true；超时或不是它 → false。 */
+async function abHearFrame(sel, nonce, waitMs) {
+  var els = window.__abQuery(sel);
+  var el = els.length ? els[0] : null;
+  if (!el) { return false; }
+  var win = el.contentWindow;
+  if (!win) { return false; }
+  return new Promise(function (resolve) {
+    var timer = setTimeout(function () { window.removeEventListener('message', onMsg); resolve(false); }, waitMs);
+    function onMsg(e) {
+      var d = e && e.data;
+      if (e.source === win && d && typeof d === 'object' && d.__abFrameProbe === nonce) {
+        clearTimeout(timer); window.removeEventListener('message', onMsg); resolve(true);
+      }
+    }
+    window.addEventListener('message', onMsg);
+  });
+}
+
+/** 在嵌入框里执行定位动作：timeoutMs > 0 等元素可操作，否则与顶层一样直接执行（同步语义）。 */
+async function abRunInPage(sel, action, value, timeoutMs) {
+  var v = value === null ? undefined : value;
+  if (timeoutMs > 0) { return window.__abWait(sel, action, v, timeoutMs); }
+  return window.__abRun(sel, action, v);
+}
+
+/** 在嵌入框里数匹配元素个数（对应 locator_count）。 */
+function abCountInPage(sel) {
+  var els = window.__abQuery(sel);
+  return els ? els.length : 0;
+}
 
 // 确保定位器在当前文档可用：新文档靠 addScriptToEvaluateOnNewDocument（一次），
 // 当前文档靠每次 Runtime.evaluate 幂等补注入（运行时自带 __abReady 守卫）
@@ -656,6 +920,144 @@ async function ensureLocatorRuntime(tabId) {
     st.injected.add(tabId);
   }
   await cdpSend(tabId, 'Runtime.evaluate', { expression: LOCATOR_RUNTIME, returnByValue: true });
+}
+
+// =====================================================================
+// 嵌套网页（iframe）定位
+//
+// 真机实测（2026-12-09，Chrome 158 修订）：
+//   - 跨站嵌入框会被 Chrome 单独分进程，页面级调试命令够不着它（Page.getFrameTree 看不到、
+//     Page.createIsolatedWorld 报 "No frame for given id found"），但 chrome.scripting.executeScript
+//     在所有嵌入框里都能用（同源、跨站、第三层都实测通过）。
+//   - "网页编号"有两套且对不上：调试命令用一长串字母数字，scripting 用数字（0、3、4…）。
+//     所以编号只能让网页自己报（问路握手），不能拿数字去调 DOM.getFrameOwner 反查。
+// 执行动作 → 一律走 chrome.scripting.executeScript（指定网页编号）；
+// 拿编号   → 在上一层网页里向嵌入框的窗口问路 + 回话核验（见上面四个 ab*Frame* 函数）。
+// 边界：任意层数的嵌套网页都能定位（含跨站框，以及标注了禁止运行脚本的 sandbox 框——扩展注入
+// 不受页面 sandbox 限制，已真机实测）；嵌入框还没加载完、或扩展没有该页面的主机权限时，会报"够不着"。
+// 顶层网页的普通动作仍走原来的 Runtime.evaluate 路径。
+// =====================================================================
+
+/** 问路口令：每次重试都换新的（同一页面里多轮问路互不串台）。 */
+function frameProbeNonce() { return 'ab-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10); }
+
+/** 在指定网页里执行函数，返回其结果。没有任何结果 = 这一层网页已经没了。 */
+async function runInFrame(tabId, frameId, func, args) {
+  const results = await chrome.scripting.executeScript({
+    target: { tabId, frameIds: [frameId] },
+    func,
+    args: args || [],
+  });
+  if (!results || !results.length) {
+    throw abErr(ERR.TAB_NOT_FOUND, 'frame ' + frameId + ' is gone');
+  }
+  return results[0].result;
+}
+
+/** 把定位器运行时注入到指定网页（运行时自带 __abReady 守卫，重复注入无害）。 */
+async function injectRuntimeInFrame(tabId, frameId) {
+  await runInFrame(tabId, frameId, abLocatorRuntime, []);
+}
+
+/** 枚举当前标签页的全部网页编号（含跨站嵌入框）。0 是顶层网页，一定在名单里。 */
+async function allFrameIds(tabId) {
+  let ids = [];
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: () => 0, // 只为拿每个网页的 frameId（实测返回值里带编号）
+    });
+    ids = (results || []).map((r) => r.frameId).filter((id) => typeof id === 'number');
+  } catch (e) {
+    // 页面里有没权限的嵌入框时整批会失败：至少还有顶层网页
+    ids = [];
+  }
+  if (ids.indexOf(0) === -1) { ids.unshift(0); } // 顶层网页的编号一定是 0
+  return ids;
+}
+
+/**
+ * 解析一层嵌入框：在 parentFrameId 那层网页里问出 frameSel 描述的嵌入框对应的网页编号。
+ * parentFrameId=null 表示顶层网页（编号 0）。
+ * 找不到元素 / 没人应答 / 核验没过时每 100ms 重试，直到超时。
+ */
+async function findFrameId(tabId, parentFrameId, frameSel, timeoutMs) {
+  const parent = parentFrameId === null ? 0 : parentFrameId;
+  const deadline = Date.now() + (timeoutMs > 0 ? timeoutMs : 0);
+  await injectRuntimeInFrame(tabId, parent); // 问路和听回答都在这一层网页里
+  let sawElement = false; // 找到过嵌入框元素（但没人应答/核验没过）→ 超时时区分两种原因
+  for (;;) {
+    const ids = await allFrameIds(tabId);
+    for (const id of ids) {
+      try { await runInFrame(tabId, id, abFrameProbeResponder, [id]); } catch (e) { /* 装不上（没权限/不允许脚本）就跳过 */ }
+    }
+    const n1 = frameProbeNonce();
+    const n2 = frameProbeNonce();
+    const ans = await runInFrame(tabId, parent, abAskFrame, [frameSel, n1, 800]);
+    if (ans && ans.notFrame) {
+      throw abErr(ERR.INVALID_PARAMS,
+        'frame selector matched <' + String(ans.tag || '?').toLowerCase() + '>, not an iframe/frame');
+    }
+    if (ans && typeof ans.id === 'number') {
+      // 核验：先在这一层网页里挂上"听回答"的监听，再让声称的编号回话。
+      // 顺序不能反：回话是异步消息，监听晚挂就会漏掉——先听后回才稳。
+      const heardP = runInFrame(tabId, parent, abHearFrame, [frameSel, n2, 800])
+        .then((v) => v === true, () => false);
+      try { await runInFrame(tabId, ans.id, abFrameProbeReply, [n2]); } catch (e) { /* 注入失败按没通过处理 */ }
+      const verified = await heardP;
+      if (verified) { return ans.id; }
+      sawElement = true; // 有网页应了声（哪怕报错编号）→ 元素是存在的
+    } else if (!(ans && ans.missing)) {
+      sawElement = true; // 找到元素了，但没人应答（noReply 等）
+    }
+    if (Date.now() >= deadline) {
+      if (sawElement) {
+        throw abErr(ERR.TAB_NOT_FOUND, 'found the frame element, but its document is unreachable: it may still be loading, or the extension has no host permission for it（找到了嵌入框元素，但够不着它里面的网页：可能还没加载完、或扩展没有这个页面的权限）');
+      }
+      throw abErr(ERR.TAB_NOT_FOUND, 'no matching element (frame): ' + J(frameSel));
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+}
+
+/** 从外到内解析 frame 链：返回 { frameId, selector }（frameId=null 表示顶层网页）。 */
+async function resolveFrameChain(tabId, selector, timeoutMs) {
+  let frameId = null;
+  let sel = selector;
+  let guard = 0;
+  while (sel && typeof sel === 'object' && sel.kind === 'frame' && guard < 100) {
+    frameId = await findFrameId(tabId, frameId, sel.frame, timeoutMs);
+    sel = sel.value;
+    guard += 1;
+  }
+  return { frameId, selector: sel };
+}
+
+/** 命令里的 timeoutMs：缺省 5000；显式给出必须是 0..10000 的整数（0 = 不等待）。 */
+function resolveWaitMs(p) {
+  const t = p ? p.timeoutMs : undefined;
+  if (t === undefined || t === null) { return 5000; }
+  if (!Number.isInteger(t) || t < 0 || t > 10000) {
+    throw abErr(ERR.INVALID_PARAMS, 'timeoutMs must be an integer between 0 and 10000');
+  }
+  return t;
+}
+
+/** 元素截图 / 文件上传还没有嵌入框版本（跨文档的矩形与文件框对象都拿不到）→ 明确拒绝。 */
+function assertNotFrameSelector(selector) {
+  const stack = [selector];
+  let guard = 0;
+  while (stack.length && guard < 1000) {
+    guard += 1;
+    const s = stack.pop();
+    if (!s || typeof s !== 'object') { continue; }
+    if (s.kind === 'frame') {
+      throw abErr(ERR.INVALID_PARAMS, '嵌套网页（frame）里暂不支持元素截图/文件上传');
+    }
+    if (s.kind === 'and' && Array.isArray(s.value)) {
+      for (const part of s.value) { stack.push(part); }
+    }
+  }
 }
 
 // =====================================================================
@@ -991,6 +1393,7 @@ async function cmdTabScreenshot(p) {
 // 元素级截图：定位器找第一个元素 → scrollIntoView → 取 getBoundingClientRect →
 // Page.captureScreenshot 带 clip 裁剪。找不到元素按 TAB_NOT_FOUND 风格报错（与定位器一致）。
 async function cmdElementScreenshot(p) {
+  assertNotFrameSelector(p.selector); // 嵌入框版本暂不支持（跨文档矩形拿不到）
   await ensureAttached(p.tabId);
   await ensureLocatorRuntime(p.tabId);
   const expr = '(function(){try{'
@@ -1022,6 +1425,38 @@ async function cmdElementScreenshot(p) {
   });
   if (!shot || !shot.data) throw abErr(ERR.INTERNAL, 'empty element screenshot');
   return { dataBase64: shot.data };
+}
+
+// 文件上传（ab_upload_file / Locator.setInputFiles）：定位器找到 <input type=file>，
+// 用 CDP DOM.setFileInputFiles 直接设置文件（浏览器照常触发 input/change 事件）。
+// 文件在不在由服务端先验证；这里只管「元素对不对、个数对不对」。
+// 本机文件交给网页 = 数据外发，服务端策略门默认要求人工确认。
+// 逻辑测试见 test/extension-set-files.test.mjs（取本函数原文 + 假调试通道）。
+async function cmdTabSetFiles(p) {
+  assertNotFrameSelector(p.selector); // 嵌入框版本暂不支持（文件框对象跨文档拿不到）
+  await ensureAttached(p.tabId);
+  await ensureLocatorRuntime(p.tabId);
+  // 先拿到元素的对象引用（objectId）：找不到 → 与定位器一致的 TAB_NOT_FOUND
+  const expr = '(function(){ var els = window.__abQuery(' + J(p.selector) + '); return els.length ? els[0] : null; })()';
+  const r = await cdpSend(p.tabId, 'Runtime.evaluate', { expression: expr, returnByValue: false });
+  const objectId = r && r.result && r.result.objectId;
+  if (!objectId) throw abErr(ERR.TAB_NOT_FOUND, 'tab_set_files: no matching element');
+  try {
+    const info = await cdpSend(p.tabId, 'Runtime.callFunctionOn', {
+      objectId,
+      functionDeclaration: 'function(){ return { file: this.tagName === "INPUT" && this.type === "file", multiple: !!this.multiple }; }',
+      returnByValue: true,
+    });
+    const v = (info && info.result && info.result.value) || {};
+    if (v.file !== true) throw abErr(ERR.INVALID_PARAMS, 'tab_set_files: target element is not <input type=file>');
+    if (v.multiple !== true && p.files.length > 1) {
+      throw abErr(ERR.INVALID_PARAMS, 'tab_set_files: input accepts a single file, got ' + p.files.length);
+    }
+    await cdpSend(p.tabId, 'DOM.setFileInputFiles', { objectId, files: p.files });
+  } finally {
+    await cdpSend(p.tabId, 'Runtime.releaseObject', { objectId }).catch(() => {}); // 临时引用用完即释放
+  }
+  return { ok: true, files: p.files.length };
 }
 
 // AX 树里值得展示的角色（可交互 + 文本类）
@@ -1142,32 +1577,72 @@ async function cmdTabClipboardWriteText() {
 
 // ---- 定位器命令（在页面内执行 __abQuery / __abAct） ----
 
+// 命令层表达式拼装（纯函数；test/locator-runtime.test.mjs 取原文连同网页脚本一起测，
+// 保证服务端发来的命令和网页里的脚本对得上）
+function locatorCountExpr(selector) { return 'window.__abQuery(' + J(selector) + ').length'; }
+function locatorRunExpr(selector, action, value) { return 'window.__abRun(' + J(selector) + ',' + J(action) + ',' + (value === undefined || value === null ? 'undefined' : J(value)) + ')'; }
+// 等元素可操作（异步）：与 locatorRunExpr 同参，多一个超时；网页里返回 Promise
+function locatorWaitExpr(selector, action, value, timeoutMs) { return 'window.__abWait(' + J(selector) + ',' + J(action) + ',' + (value === undefined || value === null ? 'undefined' : J(value)) + ',' + J(timeoutMs) + ')'; }
+
+// 把网页返回的 {ok, value} 统一成命令结果：失败时补顶层 error / errorCode，
+// 让服务端能报出"为什么失败"（原来只有一句没信息量的 locator click failed）。
+function locatorOutcome(out) {
+  if (!out || out.ok !== false) { return out; }
+  const v = (out.value && typeof out.value === 'object') ? out.value : {};
+  const res = Object.assign({}, out);
+  res.error = (typeof v.__error === 'string' && v.__error) ? v.__error : 'locator action failed';
+  res.errorCode = (v.__state !== undefined) ? 'TIMEOUT' : ERR.TAB_NOT_FOUND;
+  return res;
+}
+
 async function cmdLocatorCount(p) {
   await ensureAttached(p.tabId);
+  // frame 链：在顶层网页里找 → 可能一层套一层；没有 frame 时 resolved.frameId 为 null
+  const resolved = await resolveFrameChain(p.tabId, p.selector, resolveWaitMs(p));
+  if (resolved.frameId !== null) {
+    await injectRuntimeInFrame(p.tabId, resolved.frameId);
+    const n = await runInFrame(p.tabId, resolved.frameId, abCountInPage, [resolved.selector]);
+    return { count: (typeof n === 'number') ? n : 0 };
+  }
   await ensureLocatorRuntime(p.tabId);
   const r = await cdpSend(p.tabId, 'Runtime.evaluate', {
-    expression: 'window.__abQuery(' + J(p.selector) + ').length',
+    expression: locatorCountExpr(resolved.selector),
     returnByValue: true,
   });
   if (r && r.exceptionDetails) throw abErr(ERR.INTERNAL, 'locator query threw: ' + (r.exceptionDetails.text || ''));
   return { count: (r && r.result && typeof r.result.value === 'number') ? r.result.value : 0 };
 }
 
+// 逻辑在网页里（顶层网页走 __abRun / __abWait，嵌入框里走 abRunInPage）；
+// 这里负责解析 frame 链、拼表达式、发出去并统一失败形状。
 async function cmdLocatorAction(p) {
   await ensureAttached(p.tabId);
+  const timeoutMs = resolveWaitMs(p);
+  const resolved = await resolveFrameChain(p.tabId, p.selector, timeoutMs);
+  if (resolved.frameId !== null) {
+    // 嵌入框：调试命令够不着，改用 chrome.scripting 指定网页编号执行
+    await injectRuntimeInFrame(p.tabId, resolved.frameId);
+    const value = (p.value === undefined || p.value === null) ? null : p.value;
+    const out = await runInFrame(p.tabId, resolved.frameId, abRunInPage, [resolved.selector, p.action, value, timeoutMs]);
+    return locatorOutcome(out);
+  }
   await ensureLocatorRuntime(p.tabId);
-  const expr = '(function(){try{'
-    + 'var els=window.__abQuery(' + J(p.selector) + ');'
-    + 'if(!els.length){return {ok:false,value:{__error:"no matching element"}};}'
-    + 'var r=window.__abAct(els[0],' + J(p.action) + ',' + (p.value === undefined || p.value === null ? 'undefined' : J(p.value)) + ');'
-    + 'return {ok:true,value:(r===undefined?null:r)};'
-    + '}catch(e){return {ok:false,value:{__error:String(e&&e.message||e)}};}})()';
-  const r = await cdpSend(p.tabId, 'Runtime.evaluate', { expression: expr, returnByValue: true });
+  // allTextContents 是"读全部匹配"，没有可操作性可言：即使有超时也走原来的同步路径
+  const useWait = timeoutMs > 0 && p.action !== 'allTextContents';
+  const params = {
+    expression: useWait
+      ? locatorWaitExpr(resolved.selector, p.action, p.value, timeoutMs)
+      : locatorRunExpr(resolved.selector, p.action, p.value),
+    returnByValue: true,
+  };
+  if (useWait) { params.awaitPromise = true; }
+  const r = await cdpSend(p.tabId, 'Runtime.evaluate', params);
   if (r && r.exceptionDetails) {
-    return { ok: false, value: { __error: r.exceptionDetails.text || 'action threw' } };
+    const msg = r.exceptionDetails.text || 'action threw';
+    return { ok: false, error: msg, value: { __error: msg } };
   }
   const out = (r && r.result && r.result.value) || { ok: false, value: { __error: 'no result' } };
-  return out;
+  return locatorOutcome(out);
 }
 
 async function cmdLocatorSnapshot(p) {
@@ -1565,9 +2040,10 @@ const REGISTRY = {
   tab_clipboard_write_text: { spec: { tabId: 'number', text: 'string' }, fn: cmdTabClipboardWriteText },
 
   locator_count: { spec: { tabId: 'number', selector: 'object' }, fn: cmdLocatorCount },
-  locator_action: { spec: { tabId: 'number', selector: 'object', action: 'string', value: 'string?' }, fn: cmdLocatorAction },
+  locator_action: { spec: { tabId: 'number', selector: 'object', action: 'string', value: 'string?', timeoutMs: 'number?' }, fn: cmdLocatorAction },
   locator_snapshot: { spec: { tabId: 'number' }, fn: cmdLocatorSnapshot },
   element_screenshot: { spec: { tabId: 'number', selector: 'object' }, fn: cmdElementScreenshot },
+  tab_set_files: { spec: { tabId: 'number', selector: 'object', files: 'string[]' }, fn: cmdTabSetFiles },
   login_detect: { spec: { tabId: 'number' }, fn: cmdLoginDetect },
 
   tab_cdp_call: { spec: { tabId: 'number', method: 'string', params: 'object?' }, fn: cmdTabCdpCall },

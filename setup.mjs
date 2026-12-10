@@ -5,12 +5,13 @@
 // v1.0.1：默认走「扩展直连本地 service」（WebSocket）——不再写浏览器 native messaging
 // 清单，安装只剩「加载已解压扩展」这一下手动步骤。加 --native-host 可保留旧方案（兼容）。
 //
-// 用法：node setup.mjs [--dry-run] [--port N] [--timeout 秒] [--browser all|chrome|…|vivaldi] [--home DIR] [--native-host]
+// 用法：node setup.mjs [--dry-run] [--port N] [--timeout 秒] [--browser all|chrome|…|vivaldi] [--home DIR] [--native-host] [--config-only]
 // 唯一的手动步：在 Chrome 的「加载已解压的扩展程序」里选中 extension 目录。
+// --config-only：只写配对文件（口令/端口/扩展 ID 白名单）就退出 —— 配对文件丢了或过期时用；
+//   不开浏览器、不等扩展回连、不装助手、不清理旧安装遗留，也不写 AI 客户端配置；后台不用重启。
 
 import { spawn, spawnSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { once } from 'node:events';
 import os from 'node:os';
 import path from 'node:path';
@@ -28,6 +29,7 @@ import { compileHelper, createCua } from './service/cua.mjs';
 import { ensureCuaHelperApp } from './service/cua-app.mjs';
 import { missingPermissions, showGuideCards } from './service/cua-guide.mjs';
 import { applyMcpConfigs, universalInstructions } from './installer/mcp-config.mjs';
+import { planPairing, writePairing } from './installer/pairing.mjs';
 
 // setup.mjs 位于仓库根，REPO_ROOT 就是它所在目录（此前误用 '..' 多退一级）
 const REPO_ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -37,7 +39,7 @@ const log = (s) => console.log(s);
 const isMac = process.platform === 'darwin';
 
 function parseArgs(argv) {
-  const out = { dryRun: false, port: null, timeoutSec: 240, browser: null, home: null, noOpen: false, nativeHost: false, noMcpConfig: false };
+  const out = { dryRun: false, port: null, timeoutSec: 240, browser: null, home: null, noOpen: false, nativeHost: false, noMcpConfig: false, configOnly: false };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     const next = () => { const v = argv[++i]; if (v === undefined) throw new Error(`missing value for ${a}`); return v; };
@@ -45,11 +47,12 @@ function parseArgs(argv) {
     else if (a === '--no-open') out.noOpen = true;
     else if (a === '--native-host') out.nativeHost = true; // 兼容旧方案：写浏览器 native messaging 清单
     else if (a === '--no-mcp-config') out.noMcpConfig = true; // 不自动写 Codex/Claude/Cursor/DSH 的 MCP 配置
+    else if (a === '--config-only') out.configOnly = true; // 只写配对文件就退出
     else if (a === '--port') out.port = Number(next());
     else if (a === '--timeout') out.timeoutSec = Number(next());
     else if (a === '--browser') out.browser = next();
     else if (a === '--home') out.home = path.resolve(next());
-    else if (a === '--help' || a === '-h') { log('usage: node setup.mjs [--dry-run] [--port N] [--timeout 秒] [--browser all|chrome|…|vivaldi] [--home DIR] [--native-host] [--no-mcp-config]'); process.exit(0); }
+    else if (a === '--help' || a === '-h') { log('usage: node setup.mjs [--dry-run] [--port N] [--timeout 秒] [--browser all|chrome|…|vivaldi] [--home DIR] [--native-host] [--no-mcp-config] [--config-only]'); process.exit(0); }
     else throw new Error(`unknown argument: ${a}`);
   }
   return out;
@@ -82,21 +85,25 @@ async function main() {
   const extId = computeExtensionId(EXT_DIR);
   log(`② 本机扩展 ID：${extId}`);
 
-  // 3. 端口：指定 > 上一轮 host-config 里的 > 空闲端口
+  // 3. 端口（仅旧方案 --native-host 在这里定；默认直连方案的端口随下面的配对逻辑一起定）
   let port = args.port;
-  if (!port) {
+  if (args.nativeHost && !port) {
     try {
       const prev = JSON.parse((await import('node:fs')).readFileSync(path.join(REPO_ROOT, 'host', 'host-config.json'), 'utf8'));
       if (Number.isInteger(prev.servicePort)) port = prev.servicePort;
     } catch { /* 首次安装没有旧配置 */ }
   }
-  if (!port) port = await freePort();
+  if (args.nativeHost && !port) port = await freePort();
 
   // 4. 落配置：
-  //    默认 → host/host-config.json（端口）+ extension/runtime-config.json（直连 token/端口/扩展 ID）
+  //    默认 → 配对（口令/端口/扩展 ID 白名单）+ 端口，四份文件：固定位置 ~/.agentdesk/ 两份
+  //           （npm 重装不丢，后台优先读）+ 本目录旧位置两份（浏览器扩展读自己目录里的那一份）
   //    --native-host → 走旧安装器写浏览器 native messaging 清单 + shim（兼容）
   const homeDir = args.home ?? os.homedir();
-  const hostConfigPath = path.join(REPO_ROOT, 'host', 'host-config.json');
+  // 配对文件的「固定位置」：不带 --home 时交给 config-paths 按统一规则解析（AGENTDESK_HOME
+  // 环境变量 > 系统用户目录下的 .agentdesk），与后台、doctor、uninstall 同一条规则。
+  // （2026-12-09 之前这里直接传系统用户目录 → 设了环境变量时 setup 写在这里、后台去那里读。）
+  const pairingHome = args.home ?? undefined;
   const runtimeConfigPath = path.join(EXT_DIR, 'runtime-config.json');
   if (args.nativeHost) {
     const installParsed = parseInstallArgs(['--browser', families[0], '--extension-id', extId, '--port', String(port), ...(args.home ? ['--home', args.home] : []), ...(args.dryRun ? ['--dry-run'] : [])]);
@@ -106,32 +113,38 @@ async function main() {
     }
     log(`③ ${args.dryRun ? '[dry-run] 将写入' : '已写入'}原生宿主清单（${families.length} 个浏览器）+ 服务配置（端口 ${port}）`);
   } else {
-    const token = randomBytes(24).toString('hex');
-    const runtimeConfig = {
-      schemaVersion: 1, mode: 'ws', port, token, extensionIds: [extId],
-      updatedAt: new Date().toISOString(),
-      note: 'setup.mjs 生成；扩展直连 ws://127.0.0.1:<port>，不需要浏览器 native messaging 清单',
-    };
-    // 清掉旧安装留下的 native 清单/shim（同机迁移到直连后避免双通道）
+    // 配对：端口 = 指定 > 端口文件（固定位置优先，其次本目录）> 已有配对文件里的 > 空闲端口；
+    //       口令有就沿用（不轮换），第一次才生成。规则与来由见 installer/pairing.mjs。
+    let plan = planPairing({ root: REPO_ROOT, home: pairingHome, extId, port: args.port });
+    if (plan.port === null) plan = planPairing({ root: REPO_ROOT, home: pairingHome, extId, port: await freePort() });
+    port = plan.port;
+    const TOKEN_LABEL = { stable: '沿用固定位置的口令', legacy: '沿用本目录原来的口令，并迁入固定位置', new: '新生成' };
+    const PORT_LABEL = { explicit: '你指定', stable: '固定位置端口文件', legacy: '本目录端口文件', runtime: '原配对文件', none: '新探的空闲端口' };
+    const summary = `端口 ${port}（${PORT_LABEL[plan.portSource]}）、扩展 ID 白名单 ${plan.extensionIds.join(', ')}、口令${TOKEN_LABEL[plan.tokenSource]}`;
+    // 清掉旧安装留下的 native 清单/shim（同机迁移到直连后避免双通道）。
+    // --config-only 不做：它承诺"只写配对文件"，删文件是完整 setup 的事。
     const cleaned = [];
-    for (const family of families) {
-      for (const p of manifestPathsForFamily(family, { home: homeDir })) {
-        try {
-          if (!existsSyncSafe(p)) continue;
-          const name = JSON.parse(readFileSync(p, 'utf8')).name;
-          if (name !== NATIVE_HOST_NAME) continue;
-          if (!args.dryRun) rmSync(p, { force: true });
-          cleaned.push(p);
-        } catch { /* 解析失败/删不掉就留着，不影响直连 */ }
+    if (!args.configOnly) {
+      for (const family of families) {
+        for (const p of manifestPathsForFamily(family, { home: homeDir })) {
+          try {
+            if (!existsSyncSafe(p)) continue;
+            const name = JSON.parse(readFileSync(p, 'utf8')).name;
+            if (name !== NATIVE_HOST_NAME) continue;
+            if (!args.dryRun) rmSync(p, { force: true });
+            cleaned.push(p);
+          } catch { /* 解析失败/删不掉就留着，不影响直连 */ }
+        }
+      }
+      for (const f of ['agentdesk-host', 'agentdesk-host.cmd']) {
+        const p = path.join(REPO_ROOT, 'host', f);
+        try { if (existsSyncSafe(p)) { if (!args.dryRun) rmSync(p, { force: true }); cleaned.push(p); } } catch { /* 忽略 */ }
       }
     }
-    for (const f of ['agentdesk-host', 'agentdesk-host.cmd']) {
-      const p = path.join(REPO_ROOT, 'host', f);
-      try { if (existsSyncSafe(p)) { if (!args.dryRun) rmSync(p, { force: true }); cleaned.push(p); } } catch { /* 忽略 */ }
-    }
     if (args.dryRun) {
-      log(`③ [dry-run] 将写入直连配置：${runtimeConfigPath}（端口 ${port}、扩展 ID ${extId}、token 已生成）`);
-      log(`   [dry-run] 将清理旧 native 清单 ${cleaned.length} 份、写 ${hostConfigPath}`);
+      log(`③ [dry-run] 配对方案：${summary}`);
+      for (const file of plan.files) log(`   [dry-run] 将写入 ${file}`);
+      log(`   [dry-run] 将清理旧 native 清单 ${cleaned.length} 份`);
       const mcpEntry0 = path.join(REPO_ROOT, 'service', 'mcp-entry.mjs');
       const npxMode0 = REPO_ROOT.includes(`${path.sep}_npx${path.sep}`);
       if (!args.noMcpConfig) {
@@ -141,11 +154,20 @@ async function main() {
       log('dry-run 结束（未落盘、未启动验证）。');
       return 0;
     }
-    mkdirSync(path.dirname(hostConfigPath), { recursive: true });
-    writeFileSync(hostConfigPath, JSON.stringify({ schemaVersion: 1, serviceHost: '127.0.0.1', servicePort: port }, null, 2) + '\n');
-    writeFileSync(runtimeConfigPath, JSON.stringify(runtimeConfig, null, 2) + '\n');
-    log(`③ 已写入直连配置（端口 ${port}、扩展 ID ${extId}、一次性 token）${cleaned.length ? `；清理旧 native 清单 ${cleaned.length} 份` : ''}`);
+    writePairing({ plan });
+    log(`③ 已写入配对文件：${summary}${cleaned.length ? `；清理旧 native 清单 ${cleaned.length} 份` : ''}`);
+    log(`   固定位置：${plan.files[0]}（npm 重装/升级不丢；后台优先读这里）`);
+    log(`   本目录：${runtimeConfigPath}（浏览器扩展每次重连读这一份）`);
     log('   模式：扩展直连 ws://127.0.0.1 —— 不需要浏览器 native messaging 清单（旧方案可用 --native-host 保留）');
+
+    // --config-only：只补配对文件就结束。后台每次扩展连接都会现读配对文件，所以不用重启后台，
+    // 也不需要走后面的"起服务等扩展回连"（后台开着时那一步会因端口被占而失败）。
+    if (args.configOnly) {
+      log('');
+      log('配对文件已就位（--config-only）：后台不用重启，浏览器扩展下一次重连即生效。');
+      log('（只写配对文件：不动旧安装的清单/组件，也不写 AI 客户端配置、不装助手 —— 那些去掉 --config-only 再跑一次。）');
+      return 0;
+    }
   }
   // 供下方「等待回连」用：runtime config 已落盘，ConnectionManager 启动时会读取同一份 token/白名单
 
@@ -189,7 +211,7 @@ async function main() {
     log('⑥ 自动接入 MCP 客户端（检测到才写，写前备份，已存在跳过）…');
     const mcpResults = applyMcpConfigs({ home: homeDir, nodePath: process.execPath, entryPath: entry, npx: npxMode, dryRun: false });
     if (!mcpResults.length) {
-      log('   - 未检测到已安装的 MCP 客户端（Codex / Claude Code / Claude Desktop / Cursor / DSH）');
+      log('   - 未检测到已安装的 MCP 客户端（Codex / Claude Code / Claude Desktop / Cursor / ZCode / Windsurf / VS Code / DSH）');
     }
     for (const r of mcpResults) {
       const label = r.status === 'written' ? '✓ 已写入' : r.status === 'exists' ? '✓ 已存在（跳过）'

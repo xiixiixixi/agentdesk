@@ -4,7 +4,7 @@
 //   场景0：RemoteFrontend 全链路（hello 快照 → api.mjs 可用 → 浏览器断开 → browserClosed）
 //   场景1：两个 frontend 并发 mcp/cmd，结果按各自 id 配对不串线
 //   场景2：mcp/cmd 错误透传（伪扩展抛 -32003 → frontend 收到 code -32003）
-//   场景3：无浏览器连接时 mcp/cmd → -32002
+//   场景3：无浏览器连接时 mcp/cmd → NO_BROWSER（-32008）
 //   场景4：frontend 计数与 frontendCountChange 事件
 //   场景5：进程级——两个 mcp-entry 实例共存、stdin EOF 宽限排水、无孤儿进程
 
@@ -21,7 +21,7 @@ import { RemoteFrontend } from '../service/remote-frontend.mjs';
 import { createAgentApi } from '../service/api.mjs';
 import { loadPolicy } from '../service/policy.mjs';
 import { startMockExtension } from '../service/mock-extension.mjs';
-import { FRONTEND_HELLO, FRONTEND_CMD, PROTOCOL_VERSION } from '../shared/protocol.mjs';
+import { FRONTEND_HELLO, FRONTEND_CMD, FRONTEND_BROWSERS, PROTOCOL_VERSION } from '../shared/protocol.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const MCP_ENTRY = path.join(HERE, '..', 'service', 'mcp-entry.mjs');
@@ -191,10 +191,10 @@ test('场景2：伪扩展抛 -32003 → frontend 收到 code -32003（错误原�
 });
 
 // ===========================================================================
-// 场景3：无浏览器连接时 mcp/cmd → -32002
+// 场景3：无浏览器连接时 mcp/cmd → NO_BROWSER
 // ===========================================================================
 
-test('场景3：无浏览器连接时 mcp/cmd → code -32002（no browser connected）', async () => {
+test('场景3：无浏览器连接时 mcp/cmd → code -32008（NO_BROWSER，no browser connected）', async () => {
   const manager = await startManager();
   let f1 = null;
   try {
@@ -203,7 +203,7 @@ test('场景3：无浏览器连接时 mcp/cmd → code -32002（no browser conne
     assert.deepEqual(f1.hello.browsers, []);
     await assert.rejects(
       f1.request(FRONTEND_CMD, { command: 'tab_info', params: { tabId: 1 } }),
-      (err) => err.code === -32002 && /no browser connected/.test(err.message),
+      (err) => err.code === -32008 && /no browser connected/.test(err.message),
     );
     // 连接保持（错误不致命）：接上浏览器后同一连接可用
     const mock = await startMockExtension({ port: manager.port });
@@ -218,7 +218,40 @@ test('场景3：无浏览器连接时 mcp/cmd → code -32002（no browser conne
 });
 
 // ===========================================================================
-// 场景4：frontend 计数与 frontendCountChange
+// 场景6：mcp/browsers —— 前端向后台要一份实时浏览器名单
+// ===========================================================================
+
+test('场景6：mcp/browsers 返回后台当前的浏览器名单（随浏览器连入/断开实时变化）', async () => {
+  const manager = await startManager();
+  let mock = null;
+  let f1 = null;
+  try {
+    f1 = await connectFrontend(manager.port);
+    assert.deepEqual((await f1.request(FRONTEND_BROWSERS, {})).browsers, [], '没有浏览器时是空名单');
+
+    mock = await startMockExtension({ port: manager.port, instanceId: 'live-1', profileName: 'Work' });
+    await once(manager, 'browser');
+    const { ok, browsers } = await f1.request(FRONTEND_BROWSERS, {});
+    assert.equal(ok, true);
+    assert.equal(browsers.length, 1);
+    assert.equal(browsers[0].instanceId, 'live-1');
+    assert.equal(browsers[0].profileName, 'Work');
+
+    mock.close();
+    // 最后一个浏览器断开 → 后台按约定断开所有前端（给前端明确的「共用浏览器没了」信号）→ 重新连一个再问
+    await once(f1.ws, 'close');
+    f1.close();
+    f1 = await connectFrontend(manager.port);
+    assert.deepEqual((await f1.request(FRONTEND_BROWSERS, {})).browsers, [], '浏览器断开后名单随之清空');
+  } finally {
+    if (f1) f1.close();
+    if (mock) mock.close();
+    await manager.stop();
+  }
+});
+
+// ===========================================================================
+// 场景4：frontendSockets 计数与 frontendCountChange
 // ===========================================================================
 
 test('场景4：frontendSockets 计数：2 连接 → 断 1 个 → 1，frontendCountChange 逐次触发', async () => {
@@ -343,10 +376,16 @@ test('场景5：第二个 mcp-entry 自动 frontend 模式；service stdin EOF �
     const tools = await c2.request('tools/list', {});
     const names = tools.result.tools.map((t) => t.name);
     for (const n of ['ab_list_browsers', 'ab_new_tab', 'browser_eval']) assert.ok(names.includes(n), `缺少工具: ${n}`);
-    const browsers = await c2.request('tools/call', { name: 'ab_list_browsers', arguments: {} });
-    const parsed = JSON.parse(browsers.result.content.find((x) => x.type === 'text').text);
-    assert.equal(parsed.browsers.length, 1);
-    assert.equal(parsed.browsers[0].id, 'remote'); // 无浏览器连 service 时的占位标识
+
+    // 后台没有浏览器：前端模式下不能把占位连接 'remote' 当成真浏览器报出去
+    //（2026-12-04 真机事故：就是这个假"1 台浏览器在线"，让配对文件丢了五天没人发现）
+    const listed = await c2.request('tools/call', { name: 'ab_list_browsers', arguments: {} });
+    assert.deepEqual(JSON.parse(listed.result.content.find((x) => x.type === 'text').text), { browsers: [] });
+    const status = await c2.request('tools/call', { name: 'ab_status', arguments: {} });
+    const statusJson = JSON.parse(status.result.content.find((x) => x.type === 'text').text);
+    assert.deepEqual(statusJson.browsers, []);
+    assert.doesNotMatch(statusJson.hint, /正常.*在线/, `没连上浏览器时不能报正常。实际：${statusJson.hint}`);
+    assert.match(statusJson.hint, /没有.*浏览器/);
 
     // service 的 stdin EOF：有活跃 frontend（p2）→ 不退出，进入排水宽限
     p1.stdin.end();
@@ -439,6 +478,115 @@ test('场景5c：service 进程被杀 → 前端进程报错清晰、正常退�
   }
 });
 
+
+// ---- 后端死亡 → 前端自动恢复（进程级；对齐 mcp-entry.mjs 的恢复逻辑）----
+//
+// 2026-12-09 真机上有人按 remote-frontend.mjs 里一条过时注释（"不自动重连"）断定"重启后台会
+// 弄坏所有正在运行的会话"。实际不会：前端进程发现后台断了会自己恢复。下面两条把它固定下来：
+// 没有新后台 → 自己顶上（接管为 service）；别人已经起了新后台 → 重新以前端身份接入。
+
+/** 起 service（mcp-entry）并等就绪日志；返回 {child, err: () => 累计的 stderr}。 */
+async function spawnService(port, stdio = ['pipe', 'ignore', 'pipe']) {
+  const child = spawn(process.execPath, [MCP_ENTRY, '--port', String(port)], { env: process.env, stdio });
+  let err = '';
+  child.stderr.on('data', (c) => { err += c.toString(); });
+  await waitUntil(() => /MCP stdio ready/.test(err), { timeoutMs: 20_000 });
+  return { child, err: () => err };
+}
+
+/** 前端完成 MCP 握手后调一次 ab_open_tabs，返回解析后的 JSON（mock 扩展默认给 1 个标签页）。 */
+async function openTabsVia(client) {
+  const res = await client.request('tools/call', { name: 'ab_open_tabs', arguments: {} });
+  return JSON.parse(res.result.content.find((x) => x.type === 'text').text);
+}
+
+/** 调一次 ab_status，返回解析后的 JSON。 */
+async function abStatusVia(client) {
+  const res = await client.request('tools/call', { name: 'ab_status', arguments: {} });
+  return JSON.parse(res.result.content.find((x) => x.type === 'text').text);
+}
+
+test('场景5d：后台被杀、没有新后台 → 前端自己顶上成为新后台，工具不用重启就恢复', { timeout: 60_000 }, async () => {
+  const port = await freePort();
+  const p1 = await spawnService(port);
+  const p2 = spawn(process.execPath, [MCP_ENTRY, '--port', String(port)], { env: process.env, stdio: ['pipe', 'pipe', 'pipe'] });
+  let p2err = '';
+  p2.stderr.on('data', (c) => { p2err += c.toString(); });
+  let mock = null;
+  try {
+    await waitUntil(() => /frontend mode: sharing service/.test(p2err), { timeoutMs: 20_000 });
+    const c2 = mcpStdio(p2);
+    await c2.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'recover-test', version: '0.0.1' } });
+    c2.notify('notifications/initialized');
+    mock = await startMockExtension({ port });
+    await waitUntil(() => /\[browser\] connected/.test(p1.err()), { timeoutMs: 10_000 });
+    assert.equal((await openTabsVia(c2)).tabs[0].tabId, 9001, '前置：前端经后台能操作浏览器');
+    assert.equal((await abStatusVia(c2)).mode, 'frontend', '前置：此刻是前端模式');
+
+    // 杀掉后台（最 harsh：SIGKILL）。不起新后台 → 前端应自己接管端口
+    p1.child.kill('SIGKILL');
+    await waitUntil(() => /已接管为 service 模式/.test(p2err), { timeoutMs: 15_000 });
+    assert.match(p2err, /MCP stdio ready|listening|已接管/, `日志：\n${p2err}`);
+    // 体检要说实话：进程已经顶上成为后台了，ab_status 不能还报 frontend
+    assert.equal((await abStatusVia(c2)).mode, 'service', '顶上之后 ab_status 应报 service（实际日志已写"已接管为 service 模式"）');
+
+    // 浏览器会自动重拨（真实场景）；这里直接重连伪扩展，验证前端进程现在自己就是后台
+    mock.close();
+    mock = await startMockExtension({ port });
+    // 等新后台登记上重连的浏览器再调工具（与场景 5e 同法）：伪扩展连上 ≠ 服务端已处理完登记；
+    // 全量并行跑时这一拍会被拉长，不等的话工具会如实回"没有浏览器"，测试误报失败。
+    await waitUntil(() => /\[browser\] connected/.test(p2err), { timeoutMs: 10_000 });
+    assert.equal((await openTabsVia(c2)).tabs[0].tabId, 9001, '同一个 MCP 会话里的工具应恢复可用');
+
+    p2.stdin.end();
+    assert.equal(await exitOf(p2), 0);
+  } finally {
+    if (mock) mock.close();
+    if (p1.child.exitCode === null && p1.child.signalCode === null) p1.child.kill('SIGKILL');
+    if (p2.exitCode === null && p2.signalCode === null) p2.kill('SIGKILL');
+  }
+});
+
+test('场景5e：后台被杀、别人立刻起了新后台 → 前端重新接入新后台，工具不用重启就恢复', { timeout: 60_000 }, async () => {
+  const port = await freePort();
+  const p1 = await spawnService(port);
+  const p2 = spawn(process.execPath, [MCP_ENTRY, '--port', String(port)], { env: process.env, stdio: ['pipe', 'pipe', 'pipe'] });
+  let p2err = '';
+  p2.stderr.on('data', (c) => { p2err += c.toString(); });
+  let p3 = null;
+  let mock = null;
+  try {
+    await waitUntil(() => /frontend mode: sharing service/.test(p2err), { timeoutMs: 20_000 });
+    const c2 = mcpStdio(p2);
+    await c2.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'recover-test', version: '0.0.1' } });
+    c2.notify('notifications/initialized');
+    mock = await startMockExtension({ port });
+    await waitUntil(() => /\[browser\] connected/.test(p1.err()), { timeoutMs: 10_000 });
+    assert.equal((await openTabsVia(c2)).tabs[0].tabId, 9001, '前置：前端经后台能操作浏览器');
+
+    // 杀旧后台，并在前端醒来（800ms）之前就起一个独立的新后台（service.mjs，和手工重启一样）
+    p1.child.kill('SIGKILL');
+    p3 = spawn(process.execPath, [path.join(HERE, '..', 'service', 'service.mjs'), '--port', String(port)], { env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let p3out = ''; // service.mjs 的运行日志走 stdout
+    p3.stdout.on('data', (c) => { p3out += c.toString(); });
+    await waitUntil(() => /listening/.test(p3out), { timeoutMs: 15_000 });
+
+    await waitUntil(() => /重新以 frontend 模式接入/.test(p2err), { timeoutMs: 15_000 });
+    mock.close();
+    mock = await startMockExtension({ port });
+    await waitUntil(() => /\[browser\] connected/.test(p3out), { timeoutMs: 10_000 });
+    assert.equal((await openTabsVia(c2)).tabs[0].tabId, 9001, '同一个 MCP 会话里的工具应恢复可用');
+    assert.equal((await abStatusVia(c2)).mode, 'frontend', '重新接入新后台后仍是前端模式');
+
+    p2.stdin.end();
+    assert.equal(await exitOf(p2), 0);
+  } finally {
+    if (mock) mock.close();
+    if (p1.child.exitCode === null && p1.child.signalCode === null) p1.child.kill('SIGKILL');
+    if (p2.exitCode === null && p2.signalCode === null) p2.kill('SIGKILL');
+    if (p3 && p3.exitCode === null && p3.signalCode === null) p3.kill('SIGKILL');
+  }
+});
 
 // ---- 后端死亡 → 前端接管（实战教训的回归测试）----
 test('takeover：端口空闲时可接管；端口被占时返回 null', async () => {

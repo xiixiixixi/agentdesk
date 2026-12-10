@@ -11,7 +11,8 @@
 // 行格式（每行一个 JSON）：{ts, cmd, tabId?, session?, paramsLite, redacted?}
 //   - ts：ISO 毫秒；cmd：命令名；tabId/session 出站参数里有才记。
 //   - paramsLite：只留关键参数，值脱敏——locator_action 的 value（fill/press 输入，
-//     可能含密码）与 js dialog 的 promptText 一律记 "[redacted]" 并置 redacted:true；
+//     可能含密码）、tab_ax_action 的 text（聚焦后输入的文字）与 js dialog 的 promptText
+//     一律记 "[redacted]" 并置 redacted:true；
 //     tab_cdp_call 的 params 只记键名列表（paramKeys）；webmcp_invoke_tool 只记工具名；
 //     download_open 只记 downloadId；cua_* 屏幕操作走专用 recordCua（cmd=cua_<tool>，
 //     只记目标摘要——xy 点击记坐标、type 记 [redacted] 与长度、key 记键名）。
@@ -32,11 +33,11 @@ import {
   appendFileSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync,
 } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
+import { findConfigFile, HOST_CONFIG_BASENAME } from '../shared/config-paths.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const DEFAULT_DIR = join(ROOT, 'audit');
-const DEFAULT_CONFIG_PATH = join(ROOT, 'host', 'host-config.json');
 const FILE_RE = /^audit-(\d{8})\.jsonl(?:\.(\d+))?$/;
 const DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024;
 const DEFAULT_RETENTION_DAYS = 14;
@@ -47,7 +48,7 @@ const REDACTED = '[redacted]';
 export const AUDITED_COMMANDS = new Set([
   'tab_create', 'tab_close', 'tab_claim',
   'navigate_tab_url', 'navigate_tab_back', 'navigate_tab_forward', 'navigate_tab_reload',
-  'locator_action',
+  'locator_action', 'tab_ax_action', 'tab_set_files',
   'tab_handle_js_dialog',
   'browser_viewport_set', 'browser_visibility_set',
   'webmcp_invoke_tool', 'download_open', 'tab_cdp_call',
@@ -95,6 +96,16 @@ function buildLite(cmd, p) {
     const sel = selectorLite(p.selector);
     if (sel) o.selector = sel;
     if (p.value !== undefined) { o.value = REDACTED; redacted = true; } // fill/press 输入可能含密码
+  } else if (cmd === 'tab_ax_action') {
+    if (typeof p.action === 'string') o.action = p.action;
+    if (Number.isInteger(p.elementIndex)) o.elementIndex = p.elementIndex;
+    if (p.text !== undefined) { o.text = REDACTED; redacted = true; } // 聚焦后输入的文字可能含密码
+  } else if (cmd === 'tab_set_files') {
+    const sel = selectorLite(p.selector);
+    if (sel) o.selector = sel;
+    const files = Array.isArray(p.files) ? p.files : [];
+    o.fileCount = files.length;
+    o.files = files.slice(0, 20).map((f) => truncStr(basename(String(f)), 120)); // 只记文件名，不记完整目录
   } else if (cmd === 'tab_handle_js_dialog') {
     if (typeof p.accept === 'boolean') o.accept = p.accept;
     if (p.promptText !== undefined) { o.promptText = REDACTED; redacted = true; }
@@ -142,13 +153,16 @@ function readConfigDisabled(path) {
  *   maxFileBytes  —— 单文件轮转上限（默认 5MB）
  *   retentionDays —— 保留天数（默认 14，按 mtime）
  *   disabled      —— 显式开关（优先于环境变量与 host-config）
- *   configPath    —— host-config.json 路径（默认 <包根>/host/host-config.json）
+ *   configPath    —— host-config.json 路径（默认按「固定位置 ~/.agentdesk/ 优先、安装目录其次」找）
  */
 export function createAudit(opts = {}) {
   const dir = typeof opts.dir === 'string' && opts.dir ? opts.dir : DEFAULT_DIR;
   const maxFileBytes = Number.isInteger(opts.maxFileBytes) && opts.maxFileBytes > 0 ? opts.maxFileBytes : DEFAULT_MAX_FILE_BYTES;
   const retentionDays = Number.isFinite(opts.retentionDays) && opts.retentionDays >= 0 ? opts.retentionDays : DEFAULT_RETENTION_DAYS;
-  const configPath = typeof opts.configPath === 'string' && opts.configPath ? opts.configPath : DEFAULT_CONFIG_PATH;
+  // 端口文件的默认位置：固定位置 ~/.agentdesk/ 优先（npm 重装不丢），其次安装目录里的旧位置
+  const configPath = typeof opts.configPath === 'string' && opts.configPath
+    ? opts.configPath
+    : (findConfigFile(HOST_CONFIG_BASENAME)?.path ?? null);
 
   // 关闭开关优先级：显式 opts.disabled > 环境变量 CAB_AUDIT > host-config.auditDisabled > 默认开启
   let disabled = false;

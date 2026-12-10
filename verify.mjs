@@ -17,10 +17,10 @@
 // 不走 MCP 客户端线缆（少两层、更稳）；cua 工厂注入同一份 audit/policy。
 
 import process from 'node:process';
-import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { isMain } from './shared/is-main.mjs';
+import { resolveServicePort } from './shared/config-paths.mjs';
 
 import { ConnectionManager } from './service/connection.mjs';
 import { RemoteFrontend } from './service/remote-frontend.mjs';
@@ -31,7 +31,6 @@ import { createCua } from './service/cua.mjs';
 import { ERR } from './shared/protocol.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)));
-const HOST_CONFIG = resolve(ROOT, 'host', 'host-config.json');
 const URL_EXAMPLE = 'https://example.com/';
 const URL_HTTPBIN = 'https://httpbin.org/html';
 const OVERLAY_FLASH_MS = 700;
@@ -84,14 +83,9 @@ function parseArgs(argv) {
   return out;
 }
 
-/** 与 service.mjs/mcp-entry.mjs 同一优先级：--port > host-config.json > 7331。 */
+/** 与 service.mjs/mcp-entry.mjs 同一优先级：--port > host-config.json（固定位置优先）> 7331。 */
 function resolvePort(override) {
-  if (Number.isInteger(override)) return override;
-  try {
-    const cfg = JSON.parse(readFileSync(HOST_CONFIG, 'utf8'));
-    if (Number.isInteger(cfg.servicePort) && cfg.servicePort > 0 && cfg.servicePort < 65536) return cfg.servicePort;
-  } catch { /* 无配置文件则用默认端口 */ }
-  return 7331;
+  return resolveServicePort(override);
 }
 
 // ---------- 主流程 ----------

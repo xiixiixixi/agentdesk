@@ -5,6 +5,7 @@
 //   - Claude Code      ~/.claude.json                    （mcpServers.agentdesk）
 //   - Claude Desktop   ~/Library/Application Support/Claude/claude_desktop_config.json
 //   - Cursor           ~/.cursor/mcp.json
+//   - ZCode            ~/.zcode/cli/config.json          （mcp.servers 下）
 //   - DeepSeek Harness ~/.dsh/cordis.patch.yml           （YAML 追加 dsh-mcp-client 条目）
 //
 // 原则：只改检测到的文件；写前留 .bak-agentdesk-<ts> 备份；已存在同名条目就跳过（幂等）；
@@ -29,6 +30,7 @@ export function detectMcpClients(home) {
     { label: 'Claude Code', file: path.join(home, '.claude.json'), kind: 'json' },
     { label: 'Claude Desktop', file: path.join(home, 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json'), kind: 'json' },
     { label: 'Cursor', file: path.join(home, '.cursor', 'mcp.json'), kind: 'json' },
+    { label: 'ZCode', file: path.join(home, '.zcode', 'cli', 'config.json'), kind: 'json', serversKey: 'mcp.servers' },
     { label: 'Windsurf', file: path.join(home, '.codeium', 'windsurf', 'mcp_config.json'), kind: 'json' },
     { label: 'VS Code (Copilot MCP)', file: path.join(home, 'Library', 'Application Support', 'Code', 'User', 'mcp.json'), kind: 'vscode' },
     { label: 'DeepSeek Harness', file: path.join(home, '.dsh', 'cordis.patch.yml'), kind: 'dsh' },
@@ -57,13 +59,25 @@ function writeJsonClient(client, server, opts, results, serversKey = 'mcpServers
     results.push({ label: client.label, file: client.file, status: 'skip', reason: 'JSON 顶层不是对象，未改动' });
     return;
   }
-  const servers = (doc[serversKey] && typeof doc[serversKey] === 'object' && !Array.isArray(doc[serversKey])) ? doc[serversKey] : {};
+  // serversKey 支持点号路径（如 ZCode 的 mcp.servers）
+  const keys = serversKey.split('.');
+  const leaf = keys.pop();
+  let parent = doc;
+  for (const k of keys) {
+    if (parent[k] === undefined) parent[k] = {};
+    if (!parent[k] || typeof parent[k] !== 'object' || Array.isArray(parent[k])) {
+      results.push({ label: client.label, file: client.file, status: 'skip', reason: `JSON 的 ${k} 不是对象，未改动` });
+      return;
+    }
+    parent = parent[k];
+  }
+  const servers = (parent[leaf] && typeof parent[leaf] === 'object' && !Array.isArray(parent[leaf])) ? parent[leaf] : {};
   if (servers[MCP_SERVER_NAME]) {
     results.push({ label: client.label, file: client.file, status: 'exists' });
     return;
   }
   servers[MCP_SERVER_NAME] = { type: 'stdio', command: server.command, args: server.args };
-  doc[serversKey] = servers;
+  parent[leaf] = servers;
   if (!dryRun) {
     backup(client.file, ts, dryRun, results, client.label);
     writeFileSync(client.file, JSON.stringify(doc, null, 2) + '\n');
@@ -156,7 +170,7 @@ export function applyMcpConfigs({ home, nodePath, entryPath, npx = false, dryRun
       if (client.kind === 'codex') writeCodex(client, server, opts, results);
       else if (client.kind === 'dsh') writeDsh(client, server, opts, results);
       else if (client.kind === 'vscode') writeJsonClient(client, server, opts, results, 'servers');
-      else writeJsonClient(client, server, opts, results);
+      else writeJsonClient(client, server, opts, results, client.serversKey);
     } catch (e) {
       results.push({ label: client.label, file: client.file, status: 'error', reason: e.message });
     }

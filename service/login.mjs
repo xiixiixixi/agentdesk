@@ -65,18 +65,18 @@ export function createLogin({ credentials, audit = null } = {}) {
       // 5. 填写：值经 service → 扩展直达页面输入框（不进任何日志/审计明文）
       const filled = [];
       if (det.username && typeof cred.username === 'string' && cred.username) {
-        await new Locator(tab, det.username).fill(cred.username);
+        await new Locator(tab, det.username).fill(cred.username, { timeoutMs: 0 });
         filled.push('username');
       }
       if (det.password) {
-        await new Locator(tab, det.password).fill(cred.password);
+        await new Locator(tab, det.password).fill(cred.password, { timeoutMs: 0 });
         filled.push('password');
       }
       let totpNote = null;
       if (cred.totp) {
         if (det.totp) {
           const code = totpCode(cred.totp); // 本地生成当前 6 位码，种子不出本进程
-          await new Locator(tab, det.totp).fill(code);
+          await new Locator(tab, det.totp).fill(code, { timeoutMs: 0 });
           filled.push('totp');
         } else {
           totpNote = 'totp-seed-stored-but-no-field'; // 种子存了但页面没有验证码框
@@ -86,7 +86,7 @@ export function createLogin({ credentials, audit = null } = {}) {
       // 6. 提交
       let submitted = false;
       if (det.submit) {
-        await new Locator(tab, det.submit).click();
+        await new Locator(tab, det.submit).click({ timeoutMs: 0 });
         submitted = true;
       }
 

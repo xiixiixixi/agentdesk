@@ -48,6 +48,9 @@ function defaultHandler(method, params, respond, fail) {
     case 'element_screenshot':
       respond({ dataBase64: 'bW9jay1lbGVtZW50' }); // 'mock-element'（真实 PNG 由测试覆盖）
       return;
+    case 'tab_set_files':
+      respond({ ok: true, files: (params.files ?? []).length });
+      return;
     case 'tab_ax_get_state':
       respond({ ax: JSON.stringify({ role: 'root', children: [] }) });
       return;
@@ -109,8 +112,11 @@ export async function startMockExtension({
   profileName = null,
   capabilities = ['capabilities/tab/cdp'],
   handlers = {},
+  origin = null, // 带上 Origin 头（模拟真实扩展直连：chrome-extension://<id>）
+  token = null,  // 带 ?token= 查询参数（模拟真实扩展直连的配对口令）
 } = {}) {
-  const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+  // 真实扩展直连：ws://127.0.0.1:<port>/?token=<口令>，Origin: chrome-extension://<扩展 ID>
+  const ws = new WebSocket(`ws://127.0.0.1:${port}${token ? `/?token=${encodeURIComponent(token)}` : ''}`, origin ? { origin } : undefined);
   await new Promise((resolve, reject) => { ws.once('open', resolve); ws.once('error', reject); });
 
   let onMessage = () => {};

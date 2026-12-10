@@ -11,6 +11,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { NATIVE_HOST_NAME, manifestPathsForFamily, FAMILY_NAMES } from './installer/install.mjs';
+import { pairingConfigFiles } from './installer/pairing.mjs';
 import { cuaHelperAppBundlePath } from './service/cua-app.mjs';
 
 // uninstall.mjs 位于仓库根，REPO_ROOT 就是它所在目录
@@ -18,7 +19,8 @@ const REPO_ROOT = path.dirname(fileURLToPath(import.meta.url));
 
 const dryRun = process.argv.includes('--dry-run');
 const homeIdx = process.argv.indexOf('--home');
-const home = homeIdx > -1 ? path.resolve(process.argv[homeIdx + 1]) : os.homedir();
+const explicitHome = homeIdx > -1 ? path.resolve(process.argv[homeIdx + 1]) : null;
+const home = explicitHome ?? os.homedir();
 
 // v1.0.0 改名前的旧宿主名/shim 名：拼串构成——保住「替老用户清残留」的能力，
 // 又不让旧品牌字面量回流源码（产品红线：旧品牌词零命中）。
@@ -43,20 +45,23 @@ for (const family of FAMILY_NAMES) {
     }
   }
 }
-// shim/配置/助手：新旧两代文件名都清（host/ 下的本产品构建产物）
+// shim/助手：新旧两代文件名都清（host/ 下的本产品构建产物；端口文件在下面和配对文件一起清）
 for (const f of [
   'agentdesk-host', 'agentdesk-host.cmd',
   LEGACY_SHIM_BASE, `${LEGACY_SHIM_BASE}.cmd`, // 旧名残留
-  'host-config.json', 'cua-helper',
+  'cua-helper',
 ]) {
   const p = path.join(REPO_ROOT, 'host', f);
   if (existsSync(p)) { console.log(`${dryRun ? '[dry-run] 将删除' : '已删除'} ${p}`); if (!dryRun) rmSync(p, { force: true }); }
 }
-// v1.0.1 直连配置：extension/runtime-config.json（token/端口/扩展 ID 白名单）
-const runtimeCfg = path.join(REPO_ROOT, 'extension', 'runtime-config.json');
-if (existsSync(runtimeCfg)) {
-  console.log(`${dryRun ? '[dry-run] 将删除' : '已删除'} ${runtimeCfg}`);
-  if (!dryRun) rmSync(runtimeCfg, { force: true });
+// v1.0.1 直连的配对 / 端口文件共四份：固定位置 ~/.agentdesk/ 两份 + 安装目录里的旧位置两份。
+// 固定位置那份必须清：留着的话，下次安装 setup 会把它当成"已有配对"沿用旧口令。
+// 固定位置不带 --home 时按统一规则解析（AGENTDESK_HOME 环境变量 > 系统用户目录），与 setup、后台一致。
+for (const p of pairingConfigFiles({ root: REPO_ROOT, home: explicitHome ?? undefined })) {
+  if (existsSync(p)) {
+    console.log(`${dryRun ? '[dry-run] 将删除' : '已删除'} ${p}`);
+    if (!dryRun) rmSync(p, { force: true });
+  }
 }
 
 // ~/.agentdesk/AgentDesk.app（v1.0.0 起屏幕操作助手挂在独立 .app 上）

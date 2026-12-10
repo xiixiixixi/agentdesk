@@ -20,7 +20,7 @@
 ┌─ 5 ─ MCP 客户端（任意支持 MCP 的 AI 工具）
 │        │ MCP over stdio（JSON-RPC 2.0）           ← service/mcp-entry.mjs（入口）
 │        ▼
-├─ 4 ─ MCP 工具面  service/mcp.mjs：36 个工具（ab_* 浏览器通道 + browser_eval REPL + cua_* 屏幕通道）
+├─ 4 ─ MCP 工具面  service/mcp.mjs：38 个工具（ab_* 浏览器通道 + browser_eval REPL + cua_* 屏幕通道）
 │        ▼
 ├─ 3 ─ service 命令层  service/api.mjs（Agent API）+ policy.mjs（策略门）
 │        + connection.mjs（WS 服务端 / 租约镜像 / 心跳）
@@ -47,7 +47,7 @@
 npm install -g @xiixiixixi/agentdesk
 
 # 2. 一条命令全部搞定：算扩展ID → 写直连配置 → 装 AgentDesk.app
-#    → 自动写 Codex / Claude Code / Claude Desktop / Cursor / DSH 的 MCP 配置
+#    → 自动写 Codex / Claude Code / Claude Desktop / Cursor / ZCode / DSH 的 MCP 配置
 #    → 打开 Chrome 扩展页（目录路径自动进剪贴板）→ 原地等待扩展回连验证
 agentdesk          # 即 setup；--no-mcp-config 可跳过自动写客户端配置
 ```
@@ -69,6 +69,7 @@ MCP 配置（无需路径，命令已进 PATH）：
 | Claude Code | `~/.claude.json` |
 | Claude Desktop | `~/Library/Application Support/Claude/claude_desktop_config.json` |
 | Cursor | `~/.cursor/mcp.json` |
+| ZCode | `~/.zcode/cli/config.json`（`mcp.servers` 键） |
 | Windsurf | `~/.codeium/windsurf/mcp_config.json` |
 | VS Code（Copilot MCP） | `~/Library/Application Support/Code/User/mcp.json`（`servers` 键） |
 
@@ -89,7 +90,7 @@ setup 最后会打印下面这段，也可以直接把它发给你的 AI 让它�
 > **Chrome 商店上架是可选的**：商店只是一键安装渠道，需要一次性 $5 开发者账号；暂未上架不影响使用——
 > 按下面的“开发者模式加载扩展”方式安装即可，功能完全一致。
 
-> **一条命令覆盖了什么**：装助手 App、写直连配置（token/端口）、写本机已安装 AI 客户端的 MCP 配置（Codex/Claude/Cursor/Windsurf/VS Code/DSH）、
+> **一条命令覆盖了什么**：装助手 App、写直连配置（token/端口）、写本机已安装 AI 客户端的 MCP 配置（Codex/Claude/Cursor/ZCode/Windsurf/VS Code/DSH）、
 > 打开扩展页并复制目录路径、等待扩展回连验证。**唯一剩下的手动步骤就是 Chrome 里点一次
 > “加载已解压的扩展程序”**（Chrome 不允许程序静默安装扩展，商店上架后才可能省掉）。
 
@@ -106,6 +107,7 @@ MCP 配置指向 `node /绝对路径/agentdesk/service/mcp-entry.mjs`。
 
 辅助程序装在 **`~/.agentdesk/AgentDesk.app`**（隐藏目录；Finder 里按 ⌘⇧G 输入 `~/.agentdesk` 即可看到，
 setup 结束时也会自动在 Finder 中显示它）。它只是屏幕操作权限的持权主体，不是日常打开的 App。
+配对文件与端口文件也放在这个目录里（见下面「更新到新版」）。
 
 setup 会打印唯一的手动步骤：Chrome 的 `chrome://extensions` → 开发者模式 →
 「加载已解压的扩展程序」→ 粘贴剪贴板里的目录路径。验证打钩后，setup 直接给出
@@ -121,11 +123,25 @@ setup 会打印唯一的手动步骤：Chrome 的 `chrome://extensions` → 开�
 源码用户 `npm run uninstall`。两者都只删本机直连配置（token/端口）、旧版清单残留与 AgentDesk.app，Chrome 内手动移除扩展即彻底干净。
 
 高级参数：`agentdesk -- --no-open`（不自动开 Chrome）/ `--port N` / `--timeout 秒` /
-`--browser all|chrome|edge|brave|opera|vivaldi|arc` / `--dry-run` / `--no-mcp-config`（不自动写 AI 客户端配置）。
+`--browser all|chrome|edge|brave|opera|vivaldi|arc` / `--dry-run` / `--no-mcp-config`（不自动写 AI 客户端配置）/
+`--config-only`（只写配对文件就退出：不开浏览器、不等扩展回连、不装助手，后台也不用重启）。
 源码用户等价命令：`npm run setup -- …`。
 
 更新到新版：npm 安装用户 `npm update -g @xiixiixixi/agentdesk`；源码用户 `git pull && npm install`。
-两者升级后扩展无需重新加载（ID 不变），但建议重跑一次 setup 刷新配置与 AgentDesk.app。
+升级后扩展无需重新加载（ID 不变）。
+
+> **配对文件放在 `~/.agentdesk/`，npm 重装 / 升级不会丢。** 配对文件（口令 + 端口 + 扩展 ID 白名单）
+> 和端口文件各留两份：`~/.agentdesk/` 一份（后台优先读这里），安装目录的 `extension/`、`host/` 下
+> 一份（浏览器扩展每次重连读的是自己目录里的那一份）。所以升级 npm 那份之后浏览器照常能连，不用重跑 setup。
+>
+> **从旧版本升上来要补一次**：旧版本把配对文件只放在安装目录里，升级时整个目录被换掉，配对文件就没了
+> （症状：浏览器工具全部报 `no browser connected`，而 `ab_status` 曾误报"1 台浏览器在线"）。
+> 补法：`agentdesk -- --config-only`（源码：`npm run setup -- --config-only`）—— 只写配对文件就退出，
+> 不用关 AI 会话，后台也不用重启，浏览器扩展下一次重连即生效。
+>
+> 重跑 setup **不会换口令**（已有配对沿用原口令），已加载的扩展不受影响；它是把「跑 setup 的这份程序」
+> 的扩展 ID 加进白名单。所以浏览器扩展从 A 目录加载、后台从 B 目录启动时（开发机上源码与 npm 两份并存），
+> 在 A、B 各跑一次 `--config-only` 即可两边都连得上；`npm run doctor` 会把这种不一致点出来。
 
 ## 多个浏览器：只控一个（受控权互斥）
 
@@ -135,7 +151,10 @@ setup 会打印唯一的手动步骤：Chrome 的 `chrome://extensions` → 开�
 - 打开某个浏览器的开关 = 把受控权抢到它，另一个浏览器**自动变待机**（开关弹回关闭，提示“待机：chrome 157 受控中”）；
 - 点哪个用哪个，**不需要先关掉另一个**；受控浏览器断开后，受控权自动交给还在线的另一个；
 - 不想让某个浏览器参与：在它弹窗里把开关关掉（= 断开、不连接）；
-- 默认浏览器（不指定 `browserId` 时）永远跟随受控者。
+- 默认浏览器（不指定 `browserId` 时）永远跟随受控者；
+- **想指定操作哪一台**：给 `ab_new_tab` / `ab_open_tabs` / `ab_claim_tab` / `ab_read_urls` 带 `browserId`
+  （`ab_list_browsers` 列出的 id），待机的那台也能被指定；后连上来的浏览器同样列得出来、选得到。
+  指定的那台中途下线，命令会报 `browser not found`（-32009），**不会**悄悄换到另一台上去做。
 
 > Arc 的标签接口兼容性较差（v1.0.1 加超时兜底后已可用，但仍建议日常只开一个浏览器）。
 
@@ -149,10 +168,15 @@ setup 会打印唯一的手动步骤：Chrome 的 `chrome://extensions` → 开�
 - **独立跑过服务又退出了，列表变空？** 服务是按需进程：`npm run doctor` 一条命令看断点；空列表≠报错，先 doctor。
 - **服务中途死了怎么办？** 前端模式的进程会自动**接管端口变成新服务**（浏览器扩展自动重连，AI 客户端全程无感）；连续恢复失败才退出待重拉。
 - **多个 MCP 客户端同时用？** 支持。第一个实例充当 service 并监听端口；后续实例探测到
-  端口已占用后自动切换为「前端模式」连接既有服务，共享同一个浏览器连接；全部客户端退出后
-  最后一个 service 进程退出，不留孤儿进程。
+  端口已占用后自动切换为「前端模式」连接既有服务，共享同一个浏览器连接（同样可以按 `browserId`
+  指定操作哪一台浏览器）；全部客户端退出后最后一个 service 进程退出，不留孤儿进程。
+- **升级后指定浏览器，报「后台还是旧版本，不支持指定浏览器」？** 意思是：AI 这边的程序已经是新的，
+  但充当后台的那个进程还是升级前启动的旧程序（旧后台会无视指定、照样发给排第一的浏览器，所以新程序
+  宁可报错也不发）。这种报错只出现在升级后的过渡期，不影响不指定浏览器的用法。等所有 AI 会话都是
+  升级后新开的（没有旧程序还在跑），再把后台进程重启一次就不会再出现 —— 结束后台进程后，连着它的
+  AI 进程会自动有一个顶上成为新后台，浏览器扩展自动重连，AI 会话不用关。
 
-## MCP 工具面（36 个 = 21 个浏览器通道 + 15 个屏幕通道）
+## MCP 工具面（38 个 = 23 个浏览器通道 + 15 个屏幕通道）
 
 | 工具 | 作用 |
 |---|---|
@@ -161,6 +185,8 @@ setup 会打印唯一的手动步骤：Chrome 的 `chrome://extensions` → 开�
 | `ab_new_tab` / `ab_tab_info` / `ab_navigate` | 开标签页 / 读信息 / 导航（过策略门） |
 | `ab_read_urls` | **批量隐形读页**：后台开临时标签逐个读取标题+正文、读完即关，不干扰用户当前屏幕（1-10 个 URL，被策略拦的记 blocked） |
 | `ab_screenshot` / `ab_ax_state` | 截图（PNG；可选 `selector` 做元素级截图）/ 无障碍树文本 |
+| `ab_ax_action` | 对无障碍树里的元素执行动作：`click` 点击、`focus` 聚焦（可带 `text` 输入文字）、`scroll` 滚动到可见；`elementIndex` 取自 `ab_ax_state` 的输出。 |
+| `ab_upload_file` | 上传文件：把本机文件放进网页的文件选择框（`<input type=file>`）。`filePaths` 必须是真实存在的普通文件的绝对路径；选择框只能选一个文件时不能给多个。 |
 | `ab_screencast` | **实时帧**：把标签页当直播看——`frames` 取最新画面（JPEG，首次自动开始投屏，`limit` 最多 5 帧对比变化），看完 `stop` 省资源。等加载/动画/滚动时连续取帧，比反复截图更省更直观 |
 | `ab_visibility` / `ab_viewport` | 显示/隐藏浏览器窗口（想"围观"AI 操作时 set(true)）/ 读取、设置、重置视口尺寸 |
 | `ab_claim_tab` | 认领一个已开的用户标签页（标题/网址三重匹配，防认错） |
@@ -179,6 +205,23 @@ setup 会打印唯一的手动步骤：Chrome 的 `chrome://extensions` → 开�
 | `cua_scroll` / `cua_drag` | 定向滚动（坐标/元素中心/窗口中心；方向或像素增量）/ 定向拖拽（按下→插值拖动→释放） |
 | `cua_type` / `cua_key` | 输入文本 / 按键（危险组合键过确认门） |
 | `cua_app_focus` / `cua_verify` | 应用切前台 / **物理验证**：返回动作前后两份截图证据，防"声称点了其实没点" |
+
+`tab.playwright` 定位器：支持 css / role / text / label / testid / placeholder 六种定位方式，`nth()`、`first()`、`and()`，读文字 `textContent()` / `innerText()` / `allTextContents()`，上传 `setInputFiles()`（同 `ab_upload_file`，需人工确认）；支持嵌套网页（iframe）里的定位，动作默认带"等元素可操作"（详见下面两小节）。读文字的区别（真浏览器实测）：`textContent()` 是源码里的原文，保留空格；`innerText()` 是页面上显示出来的文字，两头的空格会被浏览器去掉；`allTextContents()` 把所有匹配元素的文字都读出来（数组）。
+
+### 嵌套网页（iframe）定位
+
+`tab.playwright.frameLocator({ kind: 'css', value: '#pay' }).getByRole('button', { name: 'Pay' }).click()`。
+可以一层套一层继续 `.frameLocator(...)`；同源框、跨站框、跨站框里再嵌的框都能定位（实测三层）。
+`first()` / `nth()` / `and()` 作用在框内最里面那层——`.getByRole('listitem').nth(1)` 是"框里的第 2 个列表项"，不是"第 2 个嵌入框"。
+框里数元素、读文字、输入、`waitFor` 都能用；暂不支持的是框里的元素截图和文件上传。
+
+### 自动等待（等元素可操作）
+
+`click` 等到元素看得见、位置稳定、没被禁用、中心点没被别的东西盖住；`hover` 等到看得见、位置稳定、没被盖住；`fill` 等到看得见、可用、可编辑；其它动作（`press`、读文字等）只要求元素存在。
+默认最多等 5 秒；每个动作都能传 `{ timeoutMs }`（0～10000 的整数，0 = 不等），例如 `.click({ timeoutMs: 1000 })`。
+`waitFor({ state, timeoutMs })` 的 `state` 可取 `visible` / `hidden` / `attached` / `detached`。
+等到超时的报错长这样：`timeout waiting for element (5000ms): hidden`，末尾的原因词可能是 `missing` / `detached` / `hidden` / `unstable` / `disabled` / `not editable` / `readonly` / `obscured`。
+标签页在后台（看不见）时，网页的定时器会变慢，元素还没就绪时的复查大约每秒一次；元素本来就绪时后台不会多等（不做第二轮位置量测）。
 
 ## 屏幕通道（CUA）
 
@@ -265,6 +308,10 @@ setup 会打印唯一的手动步骤：Chrome 的 `chrome://extensions` → 开�
 - **租约可见**：被 agent 控制的标签页进专属标签组（AgentDesk）+ 橙色 ● 角标；谁借走哪个页面有据可查。
 - **审计日志**：AI 的每次浏览器操作本地留痕（`audit/` 目录 JSONL，只记有副作用的命令与人工确认，敏感值脱敏；可用 `ab_audit` 查询，host-config 设 `auditDisabled:true` 或 `CAB_AUDIT=off` 可关闭）。
 - **策略门**（`service/policy-defaults.json` 可自定义）：默认拦截 `chrome://settings` 等敏感页；危险动作（打开下载文件、部分 CDP）需人工确认令牌放行；未知动作类型一律拒绝（fail-closed）。
+- **需人工确认的动作**：`download_open`（打开下载文件）、`tab_cdp_call` 里 `confirmCdp` 名单内的命令、`webmcp_invoke_tool` 的非只读工具、`file_upload`（把本机文件上传到网页；确认说明里只列文件名，不列目录）、屏幕按键的危险组合（`cua_key`，默认 `cmd+q` / `cmd+w`，见 `confirmCuaKeys`）。
+
+确认令牌只对"批准时的那个动作"有效：换了文件、下载编号或网址，必须重新确认；令牌 5 分钟内有效、只能用一次。
+
 - **CDP 白名单**：`shared/protocol.mjs` 的 `CDP_ALLOWLIST` 之外的调试指令，服务端直接拒绝，到不了浏览器。
 - **默认后台**：浏览器窗口默认不抢焦点，按需可见。
 
@@ -288,13 +335,29 @@ npm run credential -- remove https://github.com
 它是**给可信本地客户端的便利工具，不是防恶意代码的保险箱**；超过 30 秒放弃等待但已触发的
 浏览器任务无法强制中止。
 
+**code mode（在脚本里直接调工具）**：脚本里可以用 `tools.list()` 列出除 `browser_eval` 以外的全部工具（含说明），`await tools.call(工具名, 参数)` 直接调用任一工具——文字结果已转成对象/文本，图片结果变成 `{ text, images: [{ mimeType, data }] }`；用 `nodeRepl.emitImage({ data, mimeType })` 可以把图片带给模型（一次最多 20 张）。不能在 `browser_eval` 里再调 `browser_eval`，未知工具会抛错。策略门照样生效：被策略拦截时 `tools.call` 返回 `{ blocked: true, reason, code }`（不抛错，与直接调用该工具时的形状一致）；需要人工确认的工具返回 `{ needConfirmation: true, description, token }`（同样不抛错，脚本可据此走 `ab_confirm` 流程）。
+
+### 策略门只有一个出口（2026-12-09）
+
+接口层（`service/api.mjs`）发给浏览器的每条命令都经同一个出口出站，策略检查只设在那里——全部 MCP 工具与 `browser_eval` 用的是同一套接口，谁调用都绕不过。受检查的命令：
+
+| 命令 | 规则 |
+|---|---|
+| `navigate_tab_url`、`tab_create`（带网址）、`tab_cdp_call` 里的 `Page.navigate` | 网址黑名单（默认 `chrome://settings/*`、`chrome://extensions/*`、`about:*`） |
+| `tab_create` | 每个会话最多开 20 个标签页（任何路径发出的都计数） |
+| `tab_cdp_call` | `confirmCdp` 名单内的命令需人工确认 |
+| `webmcp_invoke_tool` | 网页自己申报的非只读工具需人工确认 |
+| `download_open`、`tab_set_files` | 需人工确认 |
+
+已知边界：`tab.eval`（在网页里执行脚本）由脚本自己改地址（`location.href`）、页面上点链接、前进后退，不受网址黑名单约束——黑名单检查的是"要去的网址"，这些跳转没有这个时机；要拦只能由浏览器本身拦。
+
 ## 已知限制
 
 - 支持 Chromium 系浏览器：Chrome / Edge / Brave / Opera / Vivaldi / Arc（Windows 侧未实测）。Safari/Firefox 不适用。
 - **Arc 兼容性**：Arc 的标签分组接口实测会挂起（v1.0.1 已加 1.5s 超时兜底，未在 Arc 重载验证）；多浏览器同时装着扩展时建议只保留 Chrome 的开关打开。
 - 凭据仓**当前仅支持 macOS 钥匙串**（非 macOS 上 `ab_login`/`ab_credentials` 明确报不支持）；登录路上的**图形验证码、设备确认**（推送/短信二次确认）无法全自动，需要人工接手。
 - Windows 分支（注册表等）已实现但未在真实 Windows 上测试过。
-- 剪贴板写入返回「不支持，请用定位器输入」（诚实报错）；`downloads.open` 需 Chrome 可选权限；嵌套 iframe 内的元素定位暂不支持（`ab_login` 因此也只认主文档里的登录表单）。
+- 剪贴板写入返回「不支持，请用定位器输入」（诚实报错）；`downloads.open` 需 Chrome 可选权限；嵌套 iframe 内的元素定位已支持（见上面「嵌套网页（iframe）定位」）；仍不支持的是嵌入框里的元素截图和文件上传；`ab_login` 仍只认主文档里的登录表单。
 - 扩展 ID 依赖目录绝对路径：源码安装挪目录后需重跑 setup 并重新加载扩展；npm 全局安装不受影响（路径固定）。发布到 Chrome 商店后此限制彻底消失。
 
 ## 常见问题（FAQ）

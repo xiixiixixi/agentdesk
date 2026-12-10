@@ -23,12 +23,14 @@ import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
+// ~/.agentdesk 的位置只在 shared/config-paths.mjs 定义一处（配置文件也住在那里），这里转出
+import { AGENTDESK_HOME_DIRNAME, agentdeskHome } from '../shared/config-paths.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 export const CUA_APP_BUNDLE_ID = 'com.agentdesk.cua-helper';
 export const CUA_APP_NAME = 'AgentDesk';
-export const AGENTDESK_HOME_DIRNAME = '.agentdesk';
+export { AGENTDESK_HOME_DIRNAME, agentdeskHome };
 export const CUA_HELPER_VERSION = '1.0.1';
 
 // v1.0.1 品牌统一：旧版 .app 名（安装时清理，避免用户设置里出现两个授权主体）。
@@ -36,9 +38,6 @@ export const CUA_APP_LEGACY_NAMES = ['CUA Helper'];
 
 /** 仓库内品牌图标（随包分发；缺它也能装，只是 Finder 里没图标）。 */
 export const CUA_APP_ICON_SRC = path.join(ROOT, 'assets', 'AppIcon.icns');
-
-/** ~/.agentdesk（可注入 home 供测试）。 */
-export function agentdeskHome(home = os.homedir()) { return path.join(home, AGENTDESK_HOME_DIRNAME); }
 
 /** ~/.agentdesk/AgentDesk.app */
 export function cuaHelperAppBundlePath(home = os.homedir()) { return path.join(agentdeskHome(home), `${CUA_APP_NAME}.app`); }

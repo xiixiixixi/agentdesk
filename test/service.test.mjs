@@ -92,6 +92,44 @@ test('locator 链式 nth/first/and 序列化正确', async () => {
   } finally { mock.close(); await manager.stop(); }
 });
 
+test('locator textContent / innerText / allTextContents：动作名原样下发，返回值原样返回（文字、数组）', async () => {
+  // 2026-12-09 之前 textContent()/allTextContents() 拿到的是网页脚本给的对象；现在网页脚本
+  // 返回文字/数组（见 test/locator-runtime.test.mjs），服务层只负责原样透传——这里钉住透传约定。
+  const { manager, api } = await startStack();
+  const mock = await connectMock(manager, {
+    handlers: { locator_action: (p) => ({ ok: true, value: p.action === 'allTextContents' ? ['一', '二'] : `文字:${p.action}` }) },
+  });
+  try {
+    const pw = (await api.browsers.getDefault().tabs.new({})).playwright;
+    assert.equal(await pw.css('li').textContent(), '文字:textContent');
+    assert.equal(await pw.css('li').nth(1).innerText(), '文字:innerText');
+    assert.deepEqual(await pw.css('li').allTextContents(), ['一', '二']);
+    assert.deepEqual(
+      mock.calls.filter((c) => c.method === 'locator_action').map((c) => [c.params.action, c.params.selector.nth]),
+      [['textContent', undefined], ['innerText', 1], ['allTextContents', undefined]],
+    );
+  } finally { mock.close(); await manager.stop(); }
+});
+
+test('tab.ax.action：下发 tab_ax_action（元素编号 + 动作 + 可选文字）；参数不合法时同步报错且不发命令', async () => {
+  // 扩展早就实现了 tab_ax_action（click/focus/scroll），但接口层一直没有入口——等于没开放。
+  const { manager, api } = await startStack();
+  const mock = await connectMock(manager);
+  try {
+    const tab = await api.browsers.getDefault().tabs.new({});
+    await tab.ax.action('scroll', { elementIndex: 7 });
+    await tab.ax.action('focus', { elementIndex: 2, text: 'hi' });
+    assert.deepEqual(
+      mock.calls.filter((c) => c.method === 'tab_ax_action').map((c) => c.params),
+      [{ tabId: tab.id, action: 'scroll', elementIndex: 7 }, { tabId: tab.id, action: 'focus', elementIndex: 2, text: 'hi' }],
+    );
+    await assert.rejects(tab.ax.action('click', { elementIndex: -1 }), (err) => err.name === 'ZodError');
+    await assert.rejects(tab.ax.action('explode', { elementIndex: 1 }), (err) => err.name === 'ZodError');
+    await assert.rejects(tab.ax.action('click', {}), (err) => err.name === 'ZodError');
+    assert.equal(mock.calls.filter((c) => c.method === 'tab_ax_action').length, 2, '无效调用不应到达扩展');
+  } finally { mock.close(); await manager.stop(); }
+});
+
 test('lease 冲突错误码透传（ERR.LEASE_CONFLICT）', async () => {
   const { manager, api } = await startStack();
   const mock = await connectMock(manager, {

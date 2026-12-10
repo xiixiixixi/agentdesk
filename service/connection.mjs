@@ -12,10 +12,12 @@
 //
 // 多实例（frontend 模式，v1）：
 //   - 入站连接的第一条请求若为 {method:'mcp/hello'}（带 id）→ 归类为 frontend 连接
-//     （FrontendConnection）：回 {ok:true, protocol:1}，不参与 ext/hello 浏览器注册，
-//     liveConnections() 不含它，心跳/租约镜像逻辑也一概跳过。
-//   - frontend 发 {method:'mcp/cmd', params:{command, params}} → 服务端取第一个活跃
-//     浏览器连接执行，结果/错误原样回传（保留错误 code）；无浏览器回 -32002。
+//     （FrontendConnection）：回 {ok:true, protocol:1, browsers, features}，不参与 ext/hello
+//     浏览器注册，liveConnections() 不含它，心跳/租约镜像逻辑也一概跳过。
+//   - frontend 发 {method:'mcp/cmd', params:{command, params, browserId?}} → 带browserId
+//     就按 id 找那台浏览器执行（找不到回 BROWSER_NOT_FOUND -32009）；不带 = 第一个活跃
+//     浏览器。结果/错误原样回传（保留错误 code）；无浏览器回 NO_BROWSER(-32008)。
+//     （2026-12-09 之前固定发给第一个活跃浏览器：前端指定第二台浏览器时不生效。）
 //   - frontendSockets（Set）维护 frontend 计数，增减时触发 'frontendCountChange'。
 //   - 浏览器全部断开时主动断开所有 frontend（给前端一个明确的「共用浏览器没了」信号）。
 //
@@ -25,27 +27,36 @@
 import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
-import { EV, ERR, COMMANDS, PROTOCOL_VERSION, FRONTEND_HELLO, FRONTEND_CMD } from '../shared/protocol.mjs';
+import { EV, ERR, COMMANDS, PROTOCOL_VERSION, FRONTEND_HELLO, FRONTEND_CMD, FRONTEND_BROWSERS, FRONTEND_FEATURE_BROWSER_SELECT } from '../shared/protocol.mjs';
 
 // v1.0.1 直连模式：setup 写 extension/runtime-config.json；service 用同一份配置校验
 // 直连扩展的 Origin（chrome-extension://<id> 白名单）与 token（?token=）。
 // 文件不存在（旧安装/测试）时保持旧行为：接受 host/native 连接，网页 Origin 一律拒绝。
-const RUNTIME_CONFIG_PATH = process.env.AGENTDESK_RUNTIME_CONFIG
-  ? path.resolve(process.env.AGENTDESK_RUNTIME_CONFIG)
-  : path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'extension', 'runtime-config.json');
+//
+// 文件位置（规则见 shared/config-paths.mjs）：环境变量 AGENTDESK_RUNTIME_CONFIG 指定的文件
+// > ~/.agentdesk/runtime-config.json（固定位置，npm 重装不丢）> 本安装目录里的旧位置。
+// 2026-12-04 真机事故：npm 全局那份重装后安装目录里的配对文件被冲掉，这里只在启动时读
+// 一次 → 所有扩展被拒（1008 runtime config missing）直到手工补文件并重启后台。
+import { findConfigFile, legacyConfigPath, RUNTIME_CONFIG_BASENAME } from '../shared/config-paths.mjs';
+
+function runtimeConfigPath() {
+  return process.env.AGENTDESK_RUNTIME_CONFIG
+    ? path.resolve(process.env.AGENTDESK_RUNTIME_CONFIG)
+    : (findConfigFile(RUNTIME_CONFIG_BASENAME)?.path ?? legacyConfigPath(RUNTIME_CONFIG_BASENAME));
+}
 
 function loadRuntimeConfig() {
   try {
-    const cfg = JSON.parse(readFileSync(RUNTIME_CONFIG_PATH, 'utf8'));
+    const cfg = JSON.parse(readFileSync(runtimeConfigPath(), 'utf8'));
     if (!cfg || cfg.mode !== 'ws' || !Array.isArray(cfg.extensionIds) || typeof cfg.token !== 'string' || !cfg.token) return null;
     return cfg;
   } catch { return null; }
 }
 
-// v1 前端协议约定：无浏览器连接时的 mcp/cmd 错误码（数值上与 ERR.TAB_NOT_FOUND 相同）。
-const FRONTEND_NO_BROWSER_CODE = -32002;
+// 无浏览器连接时的 mcp/cmd 错误码：专用 NO_BROWSER。
+// （v1.1.3 及之前借用 ERR.TAB_NOT_FOUND 的 -32002，"没有浏览器"报出来像"标签页不存在"。）
+const FRONTEND_NO_BROWSER_CODE = ERR.NO_BROWSER;
 
 const DEFAULTS = {
   host: '127.0.0.1',
@@ -252,11 +263,12 @@ export class FrontendConnection {
     socket.on('message', (data) => this._onMessage(data));
     socket.on('close', () => this._onClose());
     socket.on('error', () => { /* 出错后必有 close */ });
-    // hello 应答：{ok:true, protocol:1}（browsers 为附加快照，供前端标识当前共用的浏览器；
-    // 快照会过期——v1 不推送浏览器上下线事件，前端以「第一个活跃浏览器」为准）。
+    // hello 应答：{ok:true, protocol:1, browsers, features}
+    //   browsers —— 那一刻的浏览器名单快照（会过期；前端要实时名单走 mcp/browsers）；
+    //   features —— 本后台支持的能力（如 browserSelect），旧后台没有这个字段。
     this._send({
       jsonrpc: '2.0', id: helloMsg.id,
-      result: { ok: true, protocol: PROTOCOL_VERSION, browsers: manager._browserSnapshot() },
+      result: { ok: true, protocol: PROTOCOL_VERSION, browsers: manager._browserSnapshot(), features: [FRONTEND_FEATURE_BROWSER_SELECT] },
     });
     manager._onFrontendOpen(this);
   }
@@ -278,21 +290,35 @@ export class FrontendConnection {
     // v1：frontend -> service 只有请求（mcp/cmd），通知一律忽略
   }
 
-  /** 入站请求：mcp/cmd 代理到第一个活跃浏览器；其余 METHOD_NOT_FOUND。 */
+  /** 入站请求：mcp/cmd 代理到指定/第一个活跃浏览器；mcp/browsers 回实时浏览器名单；其余 METHOD_NOT_FOUND。 */
   _onRequest(msg) {
     if (msg.method === FRONTEND_CMD) { this._onCmd(msg); return; }
+    if (msg.method === FRONTEND_BROWSERS) {
+      this._send({ jsonrpc: '2.0', id: msg.id, result: { ok: true, browsers: this.manager._browserSnapshot() } });
+      return;
+    }
     this._send({ jsonrpc: '2.0', id: msg.id, error: { code: ERR.METHOD_NOT_FOUND, message: `method not found: ${msg.method}` } });
   }
 
-  /** mcp/cmd 路由：结果/错误原样回传（保留错误 code 与 data）。 */
+  /**
+   * mcp/cmd 路由：带 browserId 就按 id 找那台浏览器（找不到回 BROWSER_NOT_FOUND，不换成
+   * 别的浏览器——两台浏览器登录的账号可能不同）；不带 = 第一个活跃浏览器。
+   * 结果/错误原样回传（保留错误 code 与 data）。
+   */
   _onCmd(msg) {
     const p = (msg.params && typeof msg.params === 'object') ? msg.params : {};
-    const conns = this.manager.liveConnections();
-    if (!conns.length) {
-      this._send({ jsonrpc: '2.0', id: msg.id, error: { code: FRONTEND_NO_BROWSER_CODE, message: 'no browser connected' } });
+    const wanted = (typeof p.browserId === 'string' && p.browserId) ? p.browserId : null;
+    const conn = wanted ? this.manager.get(wanted) : (this.manager.liveConnections()[0] ?? null);
+    if (!conn) {
+      this._send({
+        jsonrpc: '2.0', id: msg.id,
+        error: wanted
+          ? { code: ERR.BROWSER_NOT_FOUND, message: `browser not found: ${wanted}` }
+          : { code: FRONTEND_NO_BROWSER_CODE, message: 'no browser connected' },
+      });
       return;
     }
-    conns[0].cmd(p.command, p.params ?? {})
+    conn.cmd(p.command, p.params ?? {})
       .then((result) => this._send({ jsonrpc: '2.0', id: msg.id, result: result ?? {} }))
       .catch((err) => {
         const error = { code: (err && err.code !== undefined) ? err.code : ERR.INTERNAL, message: String((err && err.message) || err) };
@@ -327,7 +353,6 @@ export class ConnectionManager extends EventEmitter {
   get protocolVersion() { return PROTOCOL_VERSION; }
 
   async start() {
-    this.runtimeConfig = loadRuntimeConfig();
     await new Promise((resolve, reject) => {
       this.wss = new WebSocketServer({ host: this.opts.host, port: this.opts.port }, resolve);
       this.wss.once('error', reject);
@@ -352,7 +377,9 @@ export class ConnectionManager extends EventEmitter {
       return;
     }
     if (origin.startsWith('chrome-extension://')) {
-      const cfg = this.runtimeConfig;
+      // 每次扩展连接时现读，不在启动时缓存：setup 刚生成/更换、或事后补上的配对文件，
+      // 下一次扩展重连就生效，不用重启后台（重启会连带打断所有共用它的 AI 会话）。
+      const cfg = loadRuntimeConfig();
       const extId = origin.slice('chrome-extension://'.length).replace(/\/$/, '');
       let token = '';
       try { token = new URL(req.url || '/', 'ws://127.0.0.1').searchParams.get('token') || ''; } catch { /* 坏 URL → 空 token */ }
@@ -425,7 +452,7 @@ export class ConnectionManager extends EventEmitter {
     if (purgeTimer.unref) purgeTimer.unref();
     this.retained.set(conn.instanceId, { leases: new Map(conn.leases), closedAt: Date.now(), purgeTimer });
     // 浏览器全部断开 → 断开所有 frontend（v1 约定：给前端明确的「共用浏览器没了」信号，
-    // 而不是让它对着一个只会回 -32002 的连接空转）。
+    // 而不是让它对着一个只会回 NO_BROWSER 的连接空转）。
     if (this.liveConnections().length === 0 && this.frontendSockets.size > 0) {
       for (const f of [...this.frontendSockets]) f.socket.terminate();
     }

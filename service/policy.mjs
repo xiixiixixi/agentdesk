@@ -5,6 +5,7 @@
 //   - tab_create：maxTabsPerSession 上限
 //   - download_open / cdp：confirmActions / confirmCdp 需要人工确认
 //   - webmcp_invoke：页面申报的非只读工具需确认（页面内容不可信）
+//   - file_upload：本机文件交给网页 = 数据外发，需确认（说明里列文件名）
 //   - cua_action：屏幕操作按键的危险组合（默认 cmd+q / cmd+w，confirmCuaKeys 可配）需确认
 // 确认流程：check() 返回 {needConfirmation:true, token}；policy.approve(token) 批准后，
 // 带 {confirmationToken: token} 重试同一动作即放行（token 一次性、内存保存 5 分钟）。
@@ -13,7 +14,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 
 const DEFAULTS_PATH = join(dirname(fileURLToPath(import.meta.url)), 'policy-defaults.json');
 const TOKEN_TTL_MS = 5 * 60 * 1000;
@@ -102,6 +103,14 @@ export class Policy {
       }
       return { allowed: true };
     }
+    if (kind === 'file_upload') {
+      // 本机文件交给网页 = 数据外发：确认说明里列文件名（不列目录），让人看清要传什么
+      if (this.rules.confirmActions.includes('file_upload')) {
+        const files = Array.isArray(input.files) ? input.files.map((f) => basename(String(f))) : [];
+        return this._confirm('file_upload', `Upload ${files.length} local file(s) to the web page: ${files.join(', ')}`, input, opts);
+      }
+      return { allowed: true };
+    }
     if (kind === 'cua_action') {
       // 屏幕操作：默认只有 cua_key 的危险组合键（cmd+q 退程序 / cmd+w 关窗）需确认，
       // 其余动作（点击/输入/切前台）直行——它们已在审计与物理验证覆盖之下
@@ -131,24 +140,26 @@ export class Policy {
 
   _confirm(kind, description, input, opts) {
     const token = opts.confirmationToken;
+    const action = JSON.stringify(this._stableAction(input));
     if (typeof token === 'string') {
       const rec = this._tokens.get(token);
-      if (rec && rec.kind === kind && rec.approved && rec.expiresAt > Date.now()) {
+      // 令牌只对批准时的那个动作有效：换了文件/下载编号/网址，就得重新确认
+      if (rec && rec.kind === kind && rec.action === action && rec.approved && rec.expiresAt > Date.now()) {
         this._tokens.delete(token); // 一次性使用
         return { allowed: true };
       }
     }
     const t = createHash('sha256')
-      .update(`${JSON.stringify(this._stableAction(input))}:${Date.now()}:${randomBytes(8).toString('hex')}`)
+      .update(`${action}:${Date.now()}:${randomBytes(8).toString('hex')}`)
       .digest('hex');
     this._gc();
-    this._tokens.set(t, { kind, description, approved: false, expiresAt: Date.now() + TOKEN_TTL_MS });
+    this._tokens.set(t, { kind, action, description, approved: false, expiresAt: Date.now() + TOKEN_TTL_MS });
     return { needConfirmation: true, description, token: t };
   }
 
   _stableAction(input) {
     const out = { kind: input.kind };
-    for (const k of ['url', 'method', 'downloadId', 'name', 'combo']) if (input[k] !== undefined) out[k] = input[k];
+    for (const k of ['url', 'method', 'downloadId', 'name', 'combo', 'files']) if (input[k] !== undefined) out[k] = input[k];
     return out;
   }
 

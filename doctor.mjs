@@ -6,12 +6,13 @@
 // 输出：每项 ✓/✗ + 修复建议；最后一行总结。
 
 import net from 'node:net';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { installedBrowsers, checkNativeHostManifest } from './installer/discovery.mjs';
-import { FAMILY_NAMES } from './installer/install.mjs';
+import { computeExtensionId, FAMILY_NAMES } from './installer/install.mjs';
+import { diagnosePairing } from './installer/pairing.mjs';
 import { createCua, swiftcPath } from './service/cua.mjs';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -35,13 +36,6 @@ check('项目扩展目录 extension/ 存在', () => existsSync(path.join(ROOT, '
   : { ok: false, detail: 'extension/ 不完整：确认在项目根目录运行、仓库完整' });
 
 let port = null;
-check('host/host-config.json 存在', () => {
-  const p = path.join(ROOT, 'host', 'host-config.json');
-  if (!existsSync(p)) return { ok: false, detail: '没有这份配置说明本机没跑过 npm run setup（扩展的宿主进程不知道往哪拨号）→ 跑 agentdesk（npm 安装）或 npm run setup（源码）' };
-  const cfg = JSON.parse(readFileSync(p, 'utf8'));
-  port = cfg.servicePort;
-  return { ok: true, detail: `端口 ${cfg.servicePort}` };
-});
 
 const families = (() => {
   const a = process.argv.indexOf('--browser');
@@ -51,25 +45,36 @@ const families = (() => {
   return found.length ? [...new Set(found)] : ['chrome'];
 })();
 
-// v1.0.1：默认直连模式——检查 extension/runtime-config.json（token/端口/扩展 ID 白名单）。
-// 旧方案（native messaging 清单）不再必需，仍装了的话只做提示。
-const runtimeCfgPath = path.join(ROOT, 'extension', 'runtime-config.json');
-check('扩展直连配置 extension/runtime-config.json', () => {
-  if (!existsSync(runtimeCfgPath)) {
-    const legacy = families.some((f) => checkNativeHostManifest(f).ok);
-    return {
-      ok: false,
-      detail: legacy
-        ? '检测到旧版 native messaging 安装 → 重跑 setup 迁移到直连模式（安装更简单，无需清单）'
-        : '没有直连配置 → 跑 agentdesk（npm 安装）或 npm run setup（源码）',
-    };
+// 配对与端口（v1.0.1 默认直连模式）：两份配置都可能放在两个地方 —— 固定位置 ~/.agentdesk/
+// （npm 重装不丢，优先）或安装目录里的旧位置。位置规则和检查逻辑都在 installer/pairing.mjs，
+// 这里只负责打印。2026-12-04 真机事故：这里曾只认安装目录、也看不出"浏览器里的扩展和后台
+// 来自两份不同的程序目录"，所以配对坏了五天都没被体检发现。
+let extId = null;
+try { extId = computeExtensionId(path.join(ROOT, 'extension')); } catch { /* 目录不存在：上面第一项已经报了 */ }
+const pairing = diagnosePairing({ root: ROOT, extId });
+const WHERE = { stable: '固定位置 ~/.agentdesk/', legacy: '安装目录', default: '默认端口（没有端口文件）' };
+
+check('端口配置 host-config.json', () => (pairing.hostConfig
+  ? { ok: true, detail: `端口 ${pairing.port}（${WHERE[pairing.portSource]}）` }
+  : { ok: false, detail: pairing.runtimeConfig ? '有配对文件但没有端口文件 → 重跑 setup' : '没有端口文件说明本机没跑过 setup → 跑 agentdesk（npm 安装）或 npm run setup（源码）' }));
+port = pairing.port;
+
+check('扩展直连配对 runtime-config.json', () => {
+  const problem = pairing.problems[0];
+  if (problem) {
+    if (problem.id === 'runtime-config-missing' && families.some((f) => checkNativeHostManifest(f).ok)) {
+      return { ok: false, detail: '检测到旧版 native messaging 安装 → 重跑 setup 迁移到直连模式（安装更简单，无需清单）' };
+    }
+    return { ok: false, detail: problem.detail };
   }
-  const cfg = JSON.parse(readFileSync(runtimeCfgPath, 'utf8'));
-  if (!cfg || cfg.mode !== 'ws' || !Number.isInteger(cfg.port) || !cfg.token) return { ok: false, detail: '配置不完整/损坏 → 重跑 setup 重新生成' };
-  if (port && cfg.port !== port) return { ok: false, detail: `端口不一致（配置 ${cfg.port} vs host-config ${port}）→ 重跑 setup 重新生成` };
-  if (!Array.isArray(cfg.extensionIds) || !cfg.extensionIds.length) return { ok: false, detail: '缺少扩展 ID 白名单 → 重跑 setup' };
-  return { ok: true, detail: `直连 ws://127.0.0.1:${cfg.port}（扩展 ID ${cfg.extensionIds.join(',')}）` };
+  const rt = pairing.runtimeConfig;
+  return { ok: true, detail: `直连 ws://127.0.0.1:${rt.port}（扩展 ID ${rt.extensionIds.join(',')}）—— ${rt.path}（${WHERE[rt.source]}）` };
 });
+// 其余问题各占一行（例如：本目录的扩展 ID 不在白名单里、端口不一致）
+const PROBLEM_TITLE = { 'ext-id-not-whitelisted': '本目录的扩展 ID 在配对白名单里', 'port-mismatch': '配对文件与端口文件的端口一致' };
+for (const problem of pairing.problems.slice(1)) check(PROBLEM_TITLE[problem.id] ?? problem.id, () => ({ ok: false, detail: problem.detail }));
+// 不算故障但值得知道的（例如：配对文件只在安装目录里，重装会丢）
+for (const note of pairing.notes) check('配对文件位置', () => ({ ok: true, detail: note.detail }));
 
 const listening = port ? await portListening('127.0.0.1', port) : false;
 if (port) {
