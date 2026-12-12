@@ -485,7 +485,18 @@ export class ConnectionManager extends EventEmitter {
     this.frontendSockets.clear();
     for (const r of this.retained.values()) clearTimeout(r.purgeTimer);
     this.retained.clear();
-    if (this.wss) await new Promise((resolve) => this.wss.close(() => resolve()));
+    if (!this.wss) return;
+    // 先掐连接、再关端口：只掐上面两个名单不够——「连上了但首条消息还没到」的连接两个名单里
+    // 都不在（见 _onConnection.onFirst），而 ws 的 close() 不会替我们掐连接，只等 clients 空
+    // → stop() 永远不返回（2026-12-11 隔离实测：挂扩展连接时 3~4s 关不完）。wss.clients 里
+    // 是全量，包括没登记的，逐个 terminate。
+    for (const socket of this.wss.clients) { try { socket.terminate(); } catch { /* 已关 */ } }
+    await new Promise((resolve) => {
+      // 兜底 2s：等不到也放行（比如一个字节都不发的 TCP 连接）；unref 避免兜底定时器拖住进程退出
+      const timer = setTimeout(resolve, 2000);
+      if (timer.unref) timer.unref();
+      this.wss.close(() => { clearTimeout(timer); resolve(); });
+    });
     this.wss = null;
   }
 }

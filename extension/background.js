@@ -96,6 +96,7 @@ const CDP_ALLOWLIST = new Set([
 const st = {
   port: null,               // 当前 runtime.Port（native messaging 兼容通道）
   ws: null,                 // 当前 WebSocket（默认通道：扩展直连本地 service）
+  connecting: false,        // 「发起连接」正在进行（并发入口去重；见 connectTransport）
   runtimeCfg: null,         // extension/runtime-config.json 内容（{mode:'ws', port, token, extensionIds}）
   enabled: true,            // 弹窗开关：false = 本浏览器不接受控制（不连接、不重连）
   controlClaimTs: 0,        // 最近一次「我要受控」时间戳（多浏览器互斥的竞选依据）
@@ -159,11 +160,23 @@ async function loadRuntimeConfig() {
 async function connectTransport() {
   if (!st.enabled) return; // 用户在本浏览器关掉了开关
   if (st.port || st.ws) return;
-  // 每次重连都重新读配置：端口/token 可能在安装、迁移、E2E 后被重写；
-  // 旧实现缓存一次，会让扩展死磕一个过期端口（真机踩过：E2E 临时端口污染真实 Chrome）。
-  st.runtimeCfg = await loadRuntimeConfig();
-  if (st.runtimeCfg) { connectWebSocket(st.runtimeCfg); return; }
-  connectNativeHost();
+  // 同一时刻只允许一次「发起连接」：bootstrap / onInstalled / 闹钟 / onStartup 会并发调进来，
+  // 旧写法在 await 读配置期间两个入口都能通过上面的检查，各建一条 WS，后建的覆盖先建的，
+  // 先建那条的 onopen 因 st.ws !== ws 直接返回——永远不发登记消息，也不会被关闭。
+  // 2026-12-11 隔离实测：15 次重载 15 次双连接；真机 Chrome 重载后同样是两条。
+  if (st.connecting) return;
+  st.connecting = true;
+  try {
+    // 每次重连都重新读配置：端口/token 可能在安装、迁移、E2E 后被重写；
+    // 旧实现缓存一次，会让扩展死磕一个过期端口（真机踩过：E2E 临时端口污染真实 Chrome）。
+    st.runtimeCfg = await loadRuntimeConfig();
+    // 等配置期间状态可能变了：开关被关掉，或别处已经连上 → 不再建
+    if (!st.enabled || st.port || st.ws) return;
+    if (st.runtimeCfg) { connectWebSocket(st.runtimeCfg); return; }
+    connectNativeHost();
+  } finally {
+    st.connecting = false; // 释放占位：断线后的重连（onTransportClosed / 闹钟）仍要能发起
+  }
 }
 
 /** 默认通道：扩展直连本地 service（无需 native host 清单，安装零配置） */
